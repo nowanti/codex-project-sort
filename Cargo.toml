@@ -1,0 +1,67 @@
+[package]
+name = "codex-project-sort"
+version = "2.0.0"
+edition = "2024"
+
+[[bin]]
+name = "codex-project-sort"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+plist = "1.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSAttributedString",
+    "NSBundle",
+    "NSDate",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSError",
+    "NSNotification",
+    "NSObject",
+    "NSProcessInfo",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "NSURL",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSAlert",
+    "NSApplication",
+    "NSButton",
+    "NSColor",
+    "NSControl",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+    "objc2-core-foundation",
+] }
+block2 = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1

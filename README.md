@@ -1,0 +1,64 @@
+<p align="center">
+  <img src="assets/AppIcon.png" width="112" height="112" alt="Codex 项目排序 图标" />
+</p>
+
+# Codex 项目排序
+
+一个轻量级 macOS 菜单栏工具，为 ChatGPT / Codex 桌面端自动按**最近提问**或**最近回复**排序左侧项目列表，并在菜单栏提供最近会话的三态指示与一键直达。
+
+## 功能特性
+
+- **项目自动排序**：支持在「最近提问」和「最近回复」两种排序模式之间一键切换，同时覆盖本机与通过 SSH 管理的远程项目。
+- **近期会话三态直达**：菜单栏展示最近 10 个会话（含机器/项目标签），用圆点颜色区分三种状态：
+  - 🟢 回复中（活跃）
+  - 🔵 已回复、未读
+  - ⚪ 空闲
+  点击任意会话可直接通过 `codex://threads/<id>[?hostId=...]` 跳转到 ChatGPT 桌面端对应会话。
+- **退出不打断工作**：退出 `Codex 项目排序` 时自动交接无头管道保活进程，保持 ChatGPT 桌面端继续运行；当你关闭 ChatGPT 后，保活进程会自动退出。
+- **开机自启**：可在菜单中直接开关登录项（管理 `~/Library/LaunchAgents/me.nowanti.codex-project-sort.plist`）。
+- **低开销只读监测**：通过文件签名跳过无变化的轮询；远程主机复用单条持久 SSH 连接并带指数退避重连（5s → 300s）。
+- **更新重启倒计时**：检测到 ChatGPT 桌面端有待生效更新时，仅在无活跃会话时弹出 10 秒倒计时提示，支持推迟。
+
+## 架构说明
+
+- **纯 Rust 核心 + 薄 macOS AppKit 壳**：零 Python、零 Node 依赖，编译为单一原生二进制（内置 SQLite）。
+- **跨平台核心分层**：
+  - `src/core/`：配置、事件采集（WAL 安全只读）、远程 SSH 查询、排序与会话状态、CDP 桥接、倒计时与日志（无 UI 依赖，便于后续扩展 Windows）。
+  - `src/platform/macos/`：AppKit 菜单栏界面、FD 3/4 调试管道与保活交接、Sparkle 更新检测、登录项管理、会话跳转 URL 与桌面自测。
+- 远程主机通过 `/usr/bin/sqlite3 -json` 查询，无需在远端安装 Python 或额外脚本。
+
+## 环境要求
+
+- macOS 14+（Apple Silicon；二进制最低目标为 macOS 11.0 arm64）
+- 已安装 Rust 工具链（`edition = "2024"`）与 Xcode Command Line Tools
+- 本机已安装 ChatGPT 桌面端（`/Applications/ChatGPT.app`）
+- 如需读取远程项目，远端主机需提供支持 `-json` 的 `/usr/bin/sqlite3` 并配置好免密 SSH
+
+## 构建与安装
+
+```bash
+# 运行单元测试
+cargo test
+
+# 构建 release 并打包签名为 Codex 项目排序.app
+./build.sh
+
+# 安装到用户应用程序目录并启动
+cp -R "Codex 项目排序.app" ~/Applications/
+open -a "$HOME/Applications/Codex 项目排序.app"
+```
+
+## 常用命令行参数
+
+- `--once --since <epoch>`：输出单次项目排序与近期会话快照
+- `--busy <since>`：检查本机与远程是否存在进行中的会话
+- `--self-test-desktop`：验证环境变量继承、三轮排序恢复及退出保活机制
+- `--hold-pipe <pid>`：内部使用的无头管道保活进程
+
+## 致谢
+
+项目排序思路与部分侧边栏交互参考自 [RyensX/OpenCodex](https://github.com/RyensX/OpenCodex)（3.0.0）。
+
+## 许可
+
+[MIT](LICENSE)

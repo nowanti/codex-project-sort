@@ -1,0 +1,1613 @@
+use crate::core::bridge::BridgeController;
+use crate::core::countdown::{
+    CountdownAction, DesktopPhase, DesktopSession, RestartCountdown, RestartRequest, UpdatePlan,
+    permits_restart,
+};
+use crate::core::events::active_since;
+use crate::core::log::log_line;
+use crate::core::model::{
+    APP_NAME, BridgeStatus, CHATGPT_BUNDLE_ID, RecentSession, SessionStatus, SortMode,
+    WatcherSnapshot, default_codex_home,
+};
+use crate::core::watcher::WatcherHandle;
+use crate::platform::macos::lifecycle::{
+    PlanDecision, SparkleState, desktop_phase, plan_decide, process_start, screen_available,
+};
+use crate::platform::macos::login_item;
+use crate::platform::macos::pipe_process::{spawn_chatgpt, spawn_pipe_keeper};
+use crate::platform::macos::session_url::{build_session_url, open_url_in_chatgpt};
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSBackingStoreType, NSButton, NSColor,
+    NSFont, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuDelegate, NSMenuItem, NSPanel,
+    NSRunningApplication, NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSTextAlignment,
+    NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWorkspace, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceScreensDidSleepNotification, NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceWillSleepNotification,
+};
+use objc2_foundation::{
+    NSAttributedString, NSBundle, NSDictionary, NSDistributedNotificationCenter,
+    NSMutableAttributedString, NSNotification, NSObject, NSObjectProtocol, NSRect, NSString,
+    NSTimer, NSUserDefaults,
+};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::fs::File;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+const MAX_TITLE_CHARS: usize = 26;
+const MAX_SESSION_ITEMS: usize = 10;
+
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void),
+    );
+}
+
+fn run_on_main<F: FnOnce() + Send + 'static>(f: F) {
+    unsafe extern "C" fn trampoline<F: FnOnce() + Send + 'static>(ctx: *mut c_void) {
+        let f = unsafe { Box::from_raw(ctx as *mut F) };
+        f();
+    }
+    let raw = Box::into_raw(Box::new(f)) as *mut c_void;
+    unsafe {
+        dispatch_async_f(&_dispatch_main_q, raw, trampoline::<F>);
+    }
+}
+
+pub fn truncated_title(text: &str, limit: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= limit {
+        collapsed
+    } else {
+        let mut out: String = chars.into_iter().take(limit).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn location_text(session: &RecentSession) -> String {
+    if session.host == "local" {
+        session.project.clone()
+    } else {
+        format!("{} · {}", session.project, session.machine)
+    }
+}
+
+fn status_icon(status: SessionStatus) -> Option<Retained<NSImage>> {
+    let (symbol, size, color) = match status {
+        SessionStatus::Running => ("smallcircle.filled.circle", 11.0, NSColor::systemGreenColor()),
+        SessionStatus::Unread => ("circle.fill", 9.5, NSColor::systemBlueColor()),
+        SessionStatus::Idle => ("circle", 9.5, NSColor::tertiaryLabelColor()),
+    };
+    let base = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(symbol),
+        Some(&NSString::from_str(status.label())),
+    )?;
+    let size_cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+        size,
+        unsafe {
+            if status == SessionStatus::Running {
+                objc2_app_kit::NSFontWeightSemibold
+            } else {
+                objc2_app_kit::NSFontWeightRegular
+            }
+        },
+    );
+    let colors = objc2_foundation::NSArray::from_retained_slice(&[color]);
+    let palette_cfg = NSImageSymbolConfiguration::configurationWithPaletteColors(&colors);
+    let combined = size_cfg.configurationByApplyingConfiguration(&palette_cfg);
+    let image = base.imageWithSymbolConfiguration(&combined)?;
+    image.setTemplate(false);
+    Some(image)
+}
+
+fn attributed_title(session: &RecentSession) -> Retained<NSAttributedString> {
+    let main_text = truncated_title(&session.title, MAX_TITLE_CHARS);
+    let suffix = format!("  {}", location_text(session));
+    let full = NSMutableAttributedString::new();
+
+    unsafe {
+        let font_main = NSFont::systemFontOfSize(13.0);
+        let color_main = NSColor::labelColor();
+        let font_main_obj: &AnyObject = &*(&*font_main as *const NSFont).cast::<AnyObject>();
+        let color_main_obj: &AnyObject = &*(&*color_main as *const NSColor).cast::<AnyObject>();
+        let attrs_main = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[
+                objc2_app_kit::NSFontAttributeName,
+                objc2_app_kit::NSForegroundColorAttributeName,
+            ],
+            &[font_main_obj, color_main_obj],
+        );
+        let part_main = NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &NSString::from_str(&main_text),
+            Some(&attrs_main),
+        );
+        full.appendAttributedString(&part_main);
+
+        let font_sub = NSFont::systemFontOfSize(12.0);
+        let color_sub = NSColor::secondaryLabelColor();
+        let font_sub_obj: &AnyObject = &*(&*font_sub as *const NSFont).cast::<AnyObject>();
+        let color_sub_obj: &AnyObject = &*(&*color_sub as *const NSColor).cast::<AnyObject>();
+        let attrs_sub = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[
+                objc2_app_kit::NSFontAttributeName,
+                objc2_app_kit::NSForegroundColorAttributeName,
+            ],
+            &[font_sub_obj, color_sub_obj],
+        );
+        let part_sub = NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &NSString::from_str(&suffix),
+            Some(&attrs_sub),
+        );
+        full.appendAttributedString(&part_sub);
+    }
+    Retained::into_super(full)
+}
+
+fn find_chatgpt_app() -> Option<Retained<NSRunningApplication>> {
+    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+        CHATGPT_BUNDLE_ID,
+    ));
+    for app in apps.iter() {
+        if app.isTerminated() {
+            continue;
+        }
+        let path_matches = app
+            .bundleURL()
+            .and_then(|u| u.path())
+            .is_some_and(|p| p.to_string() == crate::core::model::CHATGPT_APP_PATH);
+        if path_matches {
+            return Some(app);
+        }
+    }
+    None
+}
+
+fn current_session() -> Option<DesktopSession> {
+    let app = find_chatgpt_app()?;
+    if !app.isFinishedLaunching() {
+        return None;
+    }
+    let pid = app.processIdentifier();
+    let since = process_start(pid)?;
+    Some(DesktopSession { pid, since })
+}
+
+struct BridgeState {
+    controller: BridgeController,
+    child: std::process::Child,
+    pid: i32,
+    ready: bool,
+    last_status: Option<(BridgeStatus, usize)>,
+    alive: Arc<AtomicBool>,
+    keep_write: Option<File>,
+    keep_read: Option<File>,
+}
+
+struct NoticePanel {
+    panel: Retained<NSPanel>,
+    heading: Retained<NSTextField>,
+}
+
+struct AppState {
+    mtm: MainThreadMarker,
+    status_item: Option<Retained<NSStatusItem>>,
+    menu: Option<Retained<NSMenu>>,
+    status_row: Option<Retained<NSMenuItem>>,
+    connect_row: Option<Retained<NSMenuItem>>,
+    recent_header: Option<Retained<NSMenuItem>>,
+    session_rows: Vec<Retained<NSMenuItem>>,
+    displayed_sessions: Vec<RecentSession>,
+    mode_rows: Vec<Retained<NSMenuItem>>,
+    autostart_row: Option<Retained<NSMenuItem>>,
+    mode: SortMode,
+    menu_open: bool,
+
+    watcher: Option<WatcherHandle>,
+    latest_snapshot: Option<WatcherSnapshot>,
+    watcher_error: bool,
+
+    bridge: Option<BridgeState>,
+    pending_open_url: Option<String>,
+    observed_pid: Option<i32>,
+
+    cached_install: Option<SparkleState>,
+    refreshing_install: bool,
+    offered: Option<UpdatePlan>,
+
+    pending: bool,
+    checking_idle: bool,
+    quitting: bool,
+    countdown: RestartCountdown,
+    notice: Option<NoticePanel>,
+    timer: Option<Retained<NSTimer>>,
+}
+
+impl AppState {
+    fn update_status(&self, text: &str) {
+        if let Some(row) = &self.status_row {
+            row.setTitle(&NSString::from_str(text));
+        }
+        if let Some(item) = &self.status_item
+            && let Some(btn) = item.button(self.mtm)
+        {
+            btn.setToolTip(Some(&NSString::from_str(text)));
+        }
+    }
+
+    fn mark_modes(&self) {
+        if self.mode_rows.len() == 2 {
+            self.mode_rows[0].setState(if self.mode == SortMode::Prompt { 1 } else { 0 });
+            self.mode_rows[1].setState(if self.mode == SortMode::Response { 1 } else { 0 });
+        }
+    }
+
+    fn reflect_desktop(&mut self) {
+        if self.bridge.is_some() {
+            return;
+        }
+        let pid = find_chatgpt_app().map(|a| a.processIdentifier());
+        if self.observed_pid == pid {
+            return;
+        }
+        self.observed_pid = pid;
+        if !self.watcher_error {
+            self.update_status(if pid.is_none() {
+                "ChatGPT 未运行"
+            } else {
+                "尚未连接侧栏"
+            });
+        }
+    }
+
+    fn render_bridge_status(&self, status: BridgeStatus, missing: usize) {
+        let offline = if missing == 0 {
+            ""
+        } else {
+            " · 部分远程机器离线"
+        };
+        let text = match status {
+            BridgeStatus::Verified => format!("原生侧栏已同步{offline}"),
+            BridgeStatus::Sorted => format!("已排序，等待侧栏显示{offline}"),
+            BridgeStatus::Manual => "ChatGPT 正在使用手动排序".to_string(),
+            BridgeStatus::Unsupported | BridgeStatus::Mismatch => "原生侧栏未能同步".to_string(),
+            BridgeStatus::Waiting => "等待侧栏加载项目".to_string(),
+        };
+        self.update_status(&text);
+    }
+
+    fn push_snapshot_to_bridge(&self, snap: &WatcherSnapshot) {
+        if let Some(bridge) = &self.bridge
+            && bridge.ready
+        {
+            bridge
+                .controller
+                .apply(snap.project_ids(self.mode).to_vec(), snap.missing);
+        }
+    }
+
+    fn cancel_countdown(&mut self) {
+        self.countdown.cancel();
+        if let Some(notice) = &self.notice {
+            notice.panel.orderOut(None);
+        }
+    }
+
+    fn fail(&mut self, text: &str) {
+        self.pending = false;
+        self.observed_pid = find_chatgpt_app().map(|a| a.processIdentifier());
+        self.reflect_desktop();
+        self.update_status(text);
+    }
+}
+
+struct DelegateIvars {
+    state: Rc<RefCell<AppState>>,
+}
+
+thread_local! {
+    static GLOBAL_DELEGATE: RefCell<Option<Retained<ProjectMenuDelegate>>> = const { RefCell::new(None) };
+}
+
+fn with_delegate(f: impl FnOnce(&ProjectMenuDelegate)) {
+    GLOBAL_DELEGATE.with(|cell| {
+        if let Some(delegate) = cell.borrow().as_ref() {
+            f(delegate);
+        }
+    });
+}
+
+fn load_menubar_icon() -> Option<Retained<NSImage>> {
+    let bundle = NSBundle::mainBundle();
+    let path = bundle.pathForResource_ofType(
+        Some(&NSString::from_str("MenuBarIcon")),
+        Some(&NSString::from_str("png")),
+    );
+    if let Some(p) = path
+        && let Some(img) = NSImage::initWithContentsOfFile(NSImage::alloc(), &p)
+    {
+        img.setSize(objc2_foundation::NSSize::new(18.0, 18.0));
+        img.setTemplate(true);
+        return Some(img);
+    }
+    let fallback = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("folder.badge.clock"),
+        Some(&NSString::from_str(APP_NAME)),
+    )?;
+    fallback.setTemplate(true);
+    Some(fallback)
+}
+
+fn save_mode_pref(mode: SortMode) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let val = NSString::from_str(mode.as_str());
+    let obj: &AnyObject = unsafe { &*(&*val as *const NSString).cast::<AnyObject>() };
+    unsafe {
+        defaults.setObject_forKey(Some(obj), &NSString::from_str("sort"));
+    }
+}
+
+fn load_mode_pref() -> SortMode {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let raw = defaults
+        .stringForKey(&NSString::from_str("sort"))
+        .map(|s| s.to_string());
+    SortMode::from_pref(raw.as_deref())
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CodexProjectSortMenuDelegate"]
+    #[ivars = DelegateIvars]
+    struct ProjectMenuDelegate;
+
+    unsafe impl NSObjectProtocol for ProjectMenuDelegate {}
+
+    unsafe impl NSApplicationDelegate for ProjectMenuDelegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _note: &NSNotification) {
+            self.setup_ui();
+            self.start_watcher();
+            self.refresh_install_async();
+            self.register_notifications();
+            self.sync_changed();
+
+            let timer_block = RcBlock::new(|_timer: std::ptr::NonNull<NSTimer>| {
+                with_delegate(|d| d.check_idle());
+            });
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &timer_block)
+            };
+            self.ivars().state.borrow_mut().timer = Some(timer);
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _note: &NSNotification) {
+            let (watcher, bridge) = {
+                let mut st = self.ivars().state.borrow_mut();
+                st.quitting = true;
+                st.cancel_countdown();
+                if let Some(t) = st.timer.take() {
+                    t.invalidate();
+                }
+                (st.watcher.take(), st.bridge.take())
+            };
+            if let Some(w) = watcher {
+                w.stop();
+            }
+            if let Some(mut b) = bridge {
+                b.alive.store(false, Ordering::SeqCst);
+                b.controller.stop();
+                if process_start(b.pid).is_some()
+                    && let (Some(kw), Some(kr)) = (b.keep_write.take(), b.keep_read.take())
+                    && let Err(err) = spawn_pipe_keeper(b.pid, kw, kr)
+                {
+                    log_line(&format!("spawn pipe keeper failed: {err}"));
+                }
+            }
+        }
+    }
+
+    unsafe impl NSMenuDelegate for ProjectMenuDelegate {
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, _menu: &NSMenu) {
+            self.ivars().state.borrow_mut().menu_open = true;
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            self.ivars().state.borrow_mut().menu_open = false;
+        }
+
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, _menu: &NSMenu) {
+            self.replace_session_items();
+            {
+                let st = self.ivars().state.borrow();
+                if let Some(w) = &st.watcher {
+                    w.refresh();
+                }
+                if let Some(auto_row) = &st.autostart_row {
+                    auto_row.setState(if login_item::is_enabled() { 1 } else { 0 });
+                }
+            }
+            self.refresh_install_async();
+            let mut st = self.ivars().state.borrow_mut();
+            if st.pending || st.quitting {
+                return;
+            }
+            st.offered = None;
+            st.reflect_desktop();
+            let running = find_chatgpt_app();
+            let Some(connect) = st.connect_row.clone() else {
+                return;
+            };
+            if running.is_none() {
+                connect.setHidden(st.bridge.is_some());
+                connect.setTitle(&NSString::from_str("启动 ChatGPT 并排序"));
+                return;
+            }
+            let plan = st.cached_install.and_then(SparkleState::plan);
+            st.offered = plan;
+            let updating = plan.is_some_and(UpdatePlan::is_update);
+            connect.setHidden(plan.is_none() || (st.bridge.is_some() && !updating));
+            connect.setTitle(&NSString::from_str(if updating {
+                "更新 ChatGPT 并排序…"
+            } else {
+                "重启 ChatGPT 并排序…"
+            }));
+        }
+    }
+
+    impl ProjectMenuDelegate {
+        #[unsafe(method(startClicked:))]
+        fn start_clicked(&self, _sender: Option<&AnyObject>) {
+            self.handle_start();
+        }
+
+        #[unsafe(method(selectMode:))]
+        fn select_mode(&self, sender: &NSMenuItem) {
+            let mode = if sender.tag() == 0 {
+                SortMode::Prompt
+            } else {
+                SortMode::Response
+            };
+            save_mode_pref(mode);
+            let snap = {
+                let mut st = self.ivars().state.borrow_mut();
+                st.mode = mode;
+                st.mark_modes();
+                st.latest_snapshot.clone()
+            };
+            self.replace_session_items();
+            if let Some(s) = snap {
+                self.ivars().state.borrow().push_snapshot_to_bridge(&s);
+            }
+        }
+
+        #[unsafe(method(openSession:))]
+        fn open_session(&self, sender: &NSMenuItem) {
+            let idx = sender.tag() as usize;
+            let session = self
+                .ivars()
+                .state
+                .borrow()
+                .displayed_sessions
+                .get(idx)
+                .cloned();
+            let Some(session) = session else {
+                return;
+            };
+            let Some(url) = build_session_url(&session) else {
+                return;
+            };
+            if find_chatgpt_app().is_some() {
+                open_url_in_chatgpt(&url, || {
+                    run_on_main(|| {
+                        with_delegate(|d| d.ivars().state.borrow().update_status("打开会话失败"));
+                    });
+                });
+                return;
+            }
+            let should_launch = {
+                let mut st = self.ivars().state.borrow_mut();
+                st.pending_open_url = Some(url);
+                st.bridge.is_none() && !st.pending
+            };
+            if should_launch {
+                self.launch_bridge();
+            }
+        }
+
+        #[unsafe(method(toggleAutostart:))]
+        fn toggle_autostart(&self, sender: &NSMenuItem) {
+            let next = !login_item::is_enabled();
+            match login_item::set_enabled(next) {
+                Ok(()) => sender.setState(if next { 1 } else { 0 }),
+                Err(err) => {
+                    log_line(&format!("autostart toggle failed: {err}"));
+                    self.ivars()
+                        .state
+                        .borrow()
+                        .update_status("切换开机自启失败");
+                }
+            }
+        }
+
+        #[unsafe(method(laterClicked:))]
+        fn later_clicked(&self, _sender: Option<&AnyObject>) {
+            let mut st = self.ivars().state.borrow_mut();
+            if let Some(req) = st.countdown.request {
+                st.countdown.postpone(req.session);
+                st.update_status("本次暂不重启");
+            }
+            st.cancel_countdown();
+        }
+
+        #[unsafe(method(restartNowClicked:))]
+        fn restart_now_clicked(&self, _sender: Option<&AnyObject>) {
+            let req = self.ivars().state.borrow().countdown.request;
+            if let Some(req) = req {
+                self.restore_sorting(req);
+            }
+        }
+
+        #[unsafe(method(appChanged:))]
+        fn app_changed(&self, _note: &NSNotification) {
+            self.sync_changed();
+        }
+
+        #[unsafe(method(didWake:))]
+        fn did_wake(&self, _note: &NSNotification) {
+            if let Some(w) = &self.ivars().state.borrow().watcher {
+                w.wake();
+            }
+            self.refresh_install_async();
+        }
+
+        #[unsafe(method(cancelCountdownNote:))]
+        fn cancel_countdown_note(&self, _note: &NSNotification) {
+            self.ivars().state.borrow_mut().cancel_countdown();
+        }
+
+        #[unsafe(method(quitClicked:))]
+        fn quit_clicked(&self, _sender: Option<&AnyObject>) {
+            let mtm = self.mtm();
+            let app = NSApplication::sharedApplication(mtm);
+            app.terminate(None);
+        }
+    }
+);
+
+impl ProjectMenuDelegate {
+    fn setup_ui(&self) {
+        let mtm = self.mtm();
+        let status_bar = NSStatusBar::systemStatusBar();
+        let item = status_bar.statusItemWithLength(NSSquareStatusItemLength);
+        if let Some(btn) = item.button(mtm)
+            && let Some(icon) = load_menubar_icon()
+        {
+            btn.setImage(Some(&icon));
+        }
+
+        let menu = NSMenu::new(mtm);
+        menu.setDelegate(Some(ProtocolObject::from_ref(self)));
+
+        let status_row = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str("ChatGPT 未运行"),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        status_row.setEnabled(false);
+        menu.addItem(&status_row);
+
+        let connect_row = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str("启动 ChatGPT 并排序"),
+                Some(sel!(startClicked:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { connect_row.setTarget(Some(self)) };
+        menu.addItem(&connect_row);
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let recent_header =
+            NSMenuItem::sectionHeaderWithTitle(&NSString::from_str("近期会话"), mtm);
+        menu.addItem(&recent_header);
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let sort_header =
+            NSMenuItem::sectionHeaderWithTitle(&NSString::from_str("排序方式"), mtm);
+        menu.addItem(&sort_header);
+
+        let mut mode_rows = Vec::new();
+        for (idx, title) in ["最近提问", "最近回复"].into_iter().enumerate() {
+            let row = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(sel!(selectMode:)),
+                    &NSString::from_str(""),
+                )
+            };
+            row.setTag(idx as isize);
+            unsafe { row.setTarget(Some(self)) };
+            menu.addItem(&row);
+            mode_rows.push(row);
+        }
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let autostart_row = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str("开机自动启动"),
+                Some(sel!(toggleAutostart:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { autostart_row.setTarget(Some(self)) };
+        autostart_row.setState(if login_item::is_enabled() { 1 } else { 0 });
+        menu.addItem(&autostart_row);
+
+        let quit_row = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(&format!("退出 {APP_NAME}")),
+                Some(sel!(quitClicked:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { quit_row.setTarget(Some(self)) };
+        menu.addItem(&quit_row);
+
+        item.setMenu(Some(&menu));
+
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            st.status_item = Some(item);
+            st.menu = Some(menu);
+            st.status_row = Some(status_row);
+            st.connect_row = Some(connect_row);
+            st.recent_header = Some(recent_header);
+            st.mode_rows = mode_rows;
+            st.autostart_row = Some(autostart_row);
+            st.mark_modes();
+        }
+        self.replace_session_items();
+    }
+
+    fn replace_session_items(&self) {
+        let mtm = self.mtm();
+        let mut st = self.ivars().state.borrow_mut();
+        let (Some(menu), Some(header)) = (st.menu.clone(), st.recent_header.clone()) else {
+            return;
+        };
+        let anchor = menu.indexOfItem(&header);
+        if anchor < 0 {
+            return;
+        }
+        for old in st.session_rows.drain(..) {
+            if menu.indexOfItem(&old) >= 0 {
+                menu.removeItem(&old);
+            }
+        }
+        let sessions: Vec<RecentSession> = st
+            .latest_snapshot
+            .as_ref()
+            .map(|snap| snap.sessions(st.mode).iter().take(MAX_SESSION_ITEMS).cloned().collect())
+            .unwrap_or_default();
+        st.displayed_sessions = sessions.clone();
+
+        if sessions.is_empty() {
+            let empty = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str("暂无近期会话"),
+                    None,
+                    &NSString::from_str(""),
+                )
+            };
+            empty.setEnabled(false);
+            menu.insertItem_atIndex(&empty, anchor + 1);
+            st.session_rows.push(empty);
+            return;
+        }
+
+        for (idx, session) in sessions.iter().enumerate() {
+            let row = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(""),
+                    Some(sel!(openSession:)),
+                    &NSString::from_str(""),
+                )
+            };
+            row.setTag(idx as isize);
+            unsafe { row.setTarget(Some(self)) };
+            if let Some(icon) = status_icon(session.status) {
+                row.setImage(Some(&icon));
+            }
+            let attr = attributed_title(session);
+            row.setAttributedTitle(Some(&attr));
+            let tip = format!(
+                "{} · {}\n{}",
+                session.status.label(),
+                location_text(session),
+                session.title
+            );
+            row.setToolTip(Some(&NSString::from_str(&tip)));
+            menu.insertItem_atIndex(&row, anchor + 1 + idx as isize);
+            st.session_rows.push(row);
+        }
+    }
+
+    fn register_notifications(&self) {
+        let workspace_nc = NSWorkspace::sharedWorkspace().notificationCenter();
+        unsafe {
+            workspace_nc.addObserver_selector_name_object(
+                self,
+                sel!(appChanged:),
+                Some(NSWorkspaceDidLaunchApplicationNotification),
+                None,
+            );
+            workspace_nc.addObserver_selector_name_object(
+                self,
+                sel!(appChanged:),
+                Some(NSWorkspaceDidTerminateApplicationNotification),
+                None,
+            );
+            workspace_nc.addObserver_selector_name_object(
+                self,
+                sel!(didWake:),
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+            );
+            for name in [
+                NSWorkspaceWillSleepNotification,
+                NSWorkspaceScreensDidSleepNotification,
+                NSWorkspaceSessionDidResignActiveNotification,
+            ] {
+                workspace_nc.addObserver_selector_name_object(
+                    self,
+                    sel!(cancelCountdownNote:),
+                    Some(name),
+                    None,
+                );
+            }
+            let dist_nc = NSDistributedNotificationCenter::defaultCenter();
+            dist_nc.addObserver_selector_name_object(
+                self,
+                sel!(cancelCountdownNote:),
+                Some(&NSString::from_str("com.apple.screenIsLocked")),
+                None,
+            );
+        }
+    }
+
+    fn start_watcher(&self) {
+        let initial_since = current_session().map(|s| s.since).unwrap_or(0);
+        let handle = WatcherHandle::spawn(
+            default_codex_home(),
+            initial_since,
+            |snapshot| {
+                run_on_main(move || {
+                    with_delegate(|d| d.on_watcher_snapshot(snapshot));
+                });
+            },
+            || {
+                run_on_main(|| {
+                    with_delegate(|d| {
+                        let mut st = d.ivars().state.borrow_mut();
+                        if !st.quitting {
+                            st.watcher_error = true;
+                            st.update_status("读取会话失败");
+                        }
+                    });
+                });
+            },
+        );
+        self.ivars().state.borrow_mut().watcher = Some(handle);
+    }
+
+    fn on_watcher_snapshot(&self, snapshot: WatcherSnapshot) {
+        let refresh_menu = {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.quitting {
+                return;
+            }
+            st.latest_snapshot = Some(snapshot.clone());
+            if st.watcher_error {
+                st.watcher_error = false;
+                if let Some((status, missing)) = st.bridge.as_ref().and_then(|b| b.last_status) {
+                    st.render_bridge_status(status, missing);
+                } else {
+                    st.observed_pid = None;
+                    st.reflect_desktop();
+                }
+            }
+            st.push_snapshot_to_bridge(&snapshot);
+            st.menu_open
+        };
+        if refresh_menu {
+            self.replace_session_items();
+        }
+    }
+
+    fn refresh_install_async(&self) {
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.refreshing_install {
+                return;
+            }
+            st.refreshing_install = true;
+        }
+        thread::spawn(|| {
+            let state = SparkleState::read_default();
+            run_on_main(move || {
+                with_delegate(|d| {
+                    let mut st = d.ivars().state.borrow_mut();
+                    st.refreshing_install = false;
+                    st.cached_install = Some(state);
+                });
+            });
+        });
+    }
+
+    fn sync_changed(&self) {
+        let mut st = self.ivars().state.borrow_mut();
+        if st.quitting || st.pending {
+            return;
+        }
+        let since = current_session().map(|s| s.since).unwrap_or(0);
+        if let Some(w) = &st.watcher {
+            w.update_since(since);
+        }
+        st.reflect_desktop();
+    }
+
+    fn ensure_notice_panel(&self) {
+        let mtm = self.mtm();
+        let mut st = self.ivars().state.borrow_mut();
+        if st.notice.is_some() {
+            return;
+        }
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            NSPanel::alloc(mtm),
+            NSRect::new(objc2_foundation::NSPoint::new(0.0, 0.0), objc2_foundation::NSSize::new(380.0, 150.0)),
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::FullSizeContentView
+                | NSWindowStyleMask::NonactivatingPanel,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        panel.setTitle(&NSString::from_str(APP_NAME));
+        panel.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        panel.setTitlebarAppearsTransparent(true);
+        unsafe { panel.setReleasedWhenClosed(false) };
+        panel.setHidesOnDeactivate(false);
+        panel.setLevel(objc2_app_kit::NSFloatingWindowLevel);
+        panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+
+        let heading = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        heading.setFont(Some(&NSFont::boldSystemFontOfSize(16.0)));
+        heading.setAlignment(NSTextAlignment::Center);
+        heading.setFrame(NSRect::new(
+            objc2_foundation::NSPoint::new(10.0, 99.0),
+            objc2_foundation::NSSize::new(360.0, 24.0),
+        ));
+
+        let detail = NSTextField::labelWithString(
+            &NSString::from_str("为恢复项目排序，请先保存未发送的内容。"),
+            mtm,
+        );
+        detail.setAlignment(NSTextAlignment::Center);
+        detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        detail.setFrame(NSRect::new(
+            objc2_foundation::NSPoint::new(10.0, 71.0),
+            objc2_foundation::NSSize::new(360.0, 21.0),
+        ));
+
+        let later = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("暂不重启"),
+                Some(self),
+                Some(sel!(laterClicked:)),
+                mtm,
+            )
+        };
+        later.setFrame(NSRect::new(
+            objc2_foundation::NSPoint::new(23.0, 17.0),
+            objc2_foundation::NSSize::new(165.0, 34.0),
+        ));
+
+        let now = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("立即重启"),
+                Some(self),
+                Some(sel!(restartNowClicked:)),
+                mtm,
+            )
+        };
+        now.setFrame(NSRect::new(
+            objc2_foundation::NSPoint::new(192.0, 17.0),
+            objc2_foundation::NSSize::new(165.0, 34.0),
+        ));
+
+        if let Some(content) = panel.contentView() {
+            content.addSubview(&heading);
+            content.addSubview(&detail);
+            content.addSubview(&later);
+            content.addSubview(&now);
+        }
+
+        st.notice = Some(NoticePanel { panel, heading });
+    }
+
+    fn show_notice(&self, seconds: u8) {
+        self.ensure_notice_panel();
+        if let Some(notice) = &self.ivars().state.borrow().notice {
+            notice
+                .heading
+                .setStringValue(&NSString::from_str(&format!("将在 {seconds} 秒后重启 ChatGPT")));
+            if !notice.panel.isVisible() {
+                notice.panel.center();
+                notice.panel.orderFrontRegardless();
+            }
+        }
+    }
+
+    fn restore_sorting(&self, req: RestartRequest) {
+        let allowed = {
+            let mut st = self.ivars().state.borrow_mut();
+            let visible = st
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.panel.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible));
+            if st.pending || st.quitting || st.bridge.is_some() || !visible || !screen_available() {
+                st.cancel_countdown();
+                false
+            } else {
+                st.cancel_countdown();
+                true
+            }
+        };
+        if allowed {
+            self.restart_desktop(req.session, req.plan);
+        }
+    }
+
+    fn check_idle(&self) {
+        let (target, busy_state, panel_visible_opt) = {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.quitting || st.pending || st.bridge.is_some() {
+                return;
+            }
+            let Some(target) = current_session() else {
+                st.cancel_countdown();
+                return;
+            };
+            let visible = st
+                .notice
+                .as_ref()
+                .map(|n| n.panel.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible));
+            if st.countdown.deferred == Some(target) || !screen_available() || visible == Some(false) {
+                st.cancel_countdown();
+                return;
+            }
+            if let Some(w) = &st.watcher {
+                w.update_since(target.since);
+            }
+            if st.checking_idle {
+                return;
+            }
+            st.checking_idle = true;
+            let busy = match &st.latest_snapshot {
+                Some(snap) if snap.busy.any() => crate::core::countdown::Activity::Busy,
+                Some(_) => crate::core::countdown::Activity::Idle,
+                None => crate::core::countdown::Activity::Unknown,
+            };
+            (target, busy, visible)
+        };
+
+        thread::spawn(move || {
+            let phase = if busy_state == crate::core::countdown::Activity::Idle {
+                desktop_phase(target)
+            } else {
+                DesktopPhase::Starting
+            };
+            let install = if phase == DesktopPhase::Ready {
+                Some(SparkleState::read_default())
+            } else {
+                None
+            };
+            run_on_main(move || {
+                with_delegate(|d| {
+                    let action = {
+                        let mut st = d.ivars().state.borrow_mut();
+                        st.checking_idle = false;
+                        if let Some(ins) = install {
+                            st.cached_install = Some(ins);
+                        }
+                        if st.pending || st.quitting || st.bridge.is_some() {
+                            return;
+                        }
+                        let still_visible = screen_available()
+                            && st.notice.as_ref().map(|n| {
+                                n.panel
+                                    .occlusionState()
+                                    .contains(objc2_app_kit::NSWindowOcclusionState::Visible)
+                            }) != Some(false)
+                            && panel_visible_opt != Some(false);
+                        if current_session() != Some(target) {
+                            st.cancel_countdown();
+                            return;
+                        }
+                        st.countdown.tick(
+                            Some(target),
+                            install.and_then(SparkleState::plan),
+                            phase,
+                            busy_state,
+                            still_visible,
+                        )
+                    };
+                    match action {
+                        CountdownAction::Hide => d.ivars().state.borrow_mut().cancel_countdown(),
+                        CountdownAction::Show(secs) => d.show_notice(secs),
+                        CountdownAction::Restart(req) => d.restore_sorting(req),
+                    }
+                });
+            });
+        });
+    }
+
+    fn handle_start(&self) {
+        let maybe_target = {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.quitting || st.pending {
+                return;
+            }
+            let target = current_session();
+            if target.is_none() {
+                if find_chatgpt_app().is_some() {
+                    st.update_status("尚未确认启动完成，暂不重启");
+                    return;
+                }
+                if st.bridge.is_some() || st.offered.is_some() {
+                    st.reflect_desktop();
+                    return;
+                }
+                st.pending = true;
+                None
+            } else {
+                let Some(plan) = st.offered else {
+                    st.update_status("更新状态有变化，请重新打开菜单");
+                    return;
+                };
+                st.cancel_countdown();
+                st.pending = true;
+                Some((target.unwrap(), plan))
+            }
+        };
+
+        let Some((target, plan)) = maybe_target else {
+            thread::spawn(|| {
+                let install = SparkleState::read_default();
+                run_on_main(move || {
+                    with_delegate(|d| {
+                        let should_launch = {
+                            let mut st = d.ivars().state.borrow_mut();
+                            st.cached_install = Some(install);
+                            st.pending = false;
+                            if st.quitting
+                                || find_chatgpt_app().is_some()
+                                || st.bridge.is_some()
+                                || install.installer
+                                    != crate::platform::macos::lifecycle::InstallerState::Inactive
+                            {
+                                st.reflect_desktop();
+                                false
+                            } else {
+                                true
+                            }
+                        };
+                        if should_launch {
+                            d.launch_bridge();
+                        }
+                    });
+                });
+            });
+            return;
+        };
+
+        thread::spawn(move || {
+            let install = SparkleState::read_default();
+            let phase = desktop_phase(target);
+            run_on_main(move || {
+                with_delegate(|d| {
+                    let proceed = {
+                        let mut st = d.ivars().state.borrow_mut();
+                        if st.quitting {
+                            return;
+                        }
+                        st.cached_install = Some(install);
+                        if Some(plan) != install.plan() || (st.bridge.is_some() && !plan.is_update()) {
+                            st.fail("更新状态有变化，请重新打开菜单");
+                            return;
+                        }
+                        if phase != DesktopPhase::Ready {
+                            st.fail("尚未确认启动完成，暂不重启");
+                            return;
+                        }
+                        true
+                    };
+                    if !proceed {
+                        return;
+                    }
+                    let mtm = d.mtm();
+                    let alert = NSAlert::new(mtm);
+                    alert.setMessageText(&NSString::from_str(if plan.is_update() {
+                        "现在更新 ChatGPT 并恢复项目排序？"
+                    } else {
+                        "现在重启 ChatGPT 并开启项目排序？"
+                    }));
+                    alert.setInformativeText(&NSString::from_str(
+                        "重启会关闭当前窗口，请先保存草稿。正在进行的远程任务可能会中断。",
+                    ));
+                    let cancel_btn = alert.addButtonWithTitle(&NSString::from_str("取消"));
+                    let ok_btn = alert.addButtonWithTitle(&NSString::from_str(if plan.is_update() {
+                        "更新并排序"
+                    } else {
+                        "重启并排序"
+                    }));
+                    cancel_btn.setKeyEquivalent(&NSString::from_str("\r"));
+                    ok_btn.setKeyEquivalent(&NSString::from_str(""));
+                    let confirmed = alert.runModal() == NSAlertSecondButtonReturn;
+                    if !confirmed {
+                        let mut st = d.ivars().state.borrow_mut();
+                        st.pending = false;
+                        st.countdown.postpone(target);
+                        st.reflect_desktop();
+                        return;
+                    }
+                    d.restart_desktop(target, plan);
+                });
+            });
+        });
+    }
+
+    fn restart_desktop(&self, target: DesktopSession, plan: UpdatePlan) {
+        let remote_busy = {
+            let mut st = self.ivars().state.borrow_mut();
+            st.pending = true;
+            st.latest_snapshot.as_ref().is_some_and(|s| s.busy.remote)
+        };
+        thread::spawn(move || {
+            let phase = desktop_phase(target);
+            let install = SparkleState::read_default();
+            let local_activity = match active_since(target.since, &default_codex_home()) {
+                Ok(true) => crate::core::countdown::Activity::Busy,
+                Ok(false) => crate::core::countdown::Activity::Idle,
+                Err(err) => {
+                    log_line(&format!("active_since error: {err}"));
+                    crate::core::countdown::Activity::Unknown
+                }
+            };
+            run_on_main(move || {
+                with_delegate(|d| {
+                    let mut st = d.ivars().state.borrow_mut();
+                    st.cached_install = Some(install);
+                    if remote_busy {
+                        st.fail("远程有任务正在进行，已取消重启");
+                        return;
+                    }
+                    let matches = install.plan() == Some(plan);
+                    let current = current_session();
+                    if st.quitting
+                        || !screen_available()
+                        || !permits_restart(target, matches, current, phase, local_activity)
+                    {
+                        match local_activity {
+                            crate::core::countdown::Activity::Busy => {
+                                st.fail("有任务正在进行，已取消重启")
+                            }
+                            crate::core::countdown::Activity::Unknown => {
+                                st.fail("无法确认任务状态，已取消重启")
+                            }
+                            crate::core::countdown::Activity::Idle => {
+                                st.fail("ChatGPT 状态已变化，已取消重启")
+                            }
+                        }
+                        return;
+                    }
+                    let Some(running) = find_chatgpt_app() else {
+                        st.fail("ChatGPT 状态已变化，已取消重启");
+                        return;
+                    };
+                    if running.processIdentifier() != target.pid
+                        || process_start(target.pid) != Some(target.since)
+                    {
+                        st.fail("ChatGPT 状态已变化，已取消重启");
+                        return;
+                    }
+                    st.countdown.postpone(target);
+                    st.update_status(if plan.is_update() {
+                        "正在等待 ChatGPT 安装更新…"
+                    } else {
+                        "正在重启 ChatGPT…"
+                    });
+                    if let Some(c) = &st.connect_row {
+                        c.setHidden(true);
+                    }
+                    if running.terminate() {
+                        drop(st);
+                        d.wait_for_exit(target, plan, 0);
+                    } else {
+                        st.fail("ChatGPT 未能退出");
+                    }
+                });
+            });
+        });
+    }
+
+    fn wait_for_exit(&self, old: DesktopSession, plan: UpdatePlan, seconds: u32) {
+        {
+            let st = self.ivars().state.borrow();
+            if st.quitting || !st.pending {
+                return;
+            }
+        }
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(if seconds == 0 { 0 } else { 1 }));
+            let install = SparkleState::read_default();
+            run_on_main(move || {
+                with_delegate(|d| {
+                    let decision = {
+                        let mut st = d.ivars().state.borrow_mut();
+                        if st.quitting || !st.pending {
+                            return;
+                        }
+                        st.cached_install = Some(install);
+                        let same = process_start(old.pid) == Some(old.since);
+                        let other = find_chatgpt_app()
+                            .is_some_and(|a| a.processIdentifier() != old.pid || !same);
+                        let dec = plan_decide(plan, &install, same, other, st.bridge.is_some());
+                        (dec, same)
+                    };
+                    match decision.0 {
+                        PlanDecision::Launch => d.launch_bridge(),
+                        PlanDecision::YieldToApp => {
+                            let mut st = d.ivars().state.borrow_mut();
+                            st.pending = false;
+                            st.reflect_desktop();
+                        }
+                        PlanDecision::Stop => {
+                            d.ivars().state.borrow_mut().fail("ChatGPT 版本已变更，已取消启动");
+                        }
+                        PlanDecision::Wait => {
+                            if seconds >= 30 {
+                                d.ivars().state.borrow_mut().fail(if decision.1 {
+                                    "ChatGPT 尚未退出"
+                                } else {
+                                    "尚未确认更新完成，已取消自动打开"
+                                });
+                            } else {
+                                d.wait_for_exit(old, plan, seconds + 1);
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn launch_bridge(&self) {
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            st.pending = false;
+            if st.quitting || st.bridge.is_some() || find_chatgpt_app().is_some() {
+                st.reflect_desktop();
+                return;
+            }
+            if let Some(c) = &st.connect_row {
+                c.setHidden(true);
+            }
+        }
+        match spawn_chatgpt(None) {
+            Ok(proc) => {
+                let pid = proc.pid;
+                let keep_write = proc.write_pipe.try_clone().ok();
+                let keep_read = proc.read_pipe.try_clone().ok();
+                if keep_write.is_none() || keep_read.is_none() {
+                    log_line("warning: failed to clone debugging pipe for exit keepalive");
+                }
+                let alive = Arc::new(AtomicBool::new(true));
+                let controller = BridgeController::start(
+                    proc.write_pipe,
+                    proc.read_pipe,
+                    move |status, missing| {
+                        run_on_main(move || {
+                            with_delegate(|d| {
+                                let mut st = d.ivars().state.borrow_mut();
+                                if let Some(b) = st.bridge.as_mut() {
+                                    if b.pid != pid {
+                                        return;
+                                    }
+                                    b.last_status = Some((status, missing));
+                                } else {
+                                    return;
+                                }
+                                if !st.pending && !st.watcher_error {
+                                    st.render_bridge_status(status, missing);
+                                }
+                            });
+                        });
+                    },
+                );
+                {
+                    let mut st = self.ivars().state.borrow_mut();
+                    st.observed_pid = Some(pid);
+                    st.bridge = Some(BridgeState {
+                        controller,
+                        child: proc.child,
+                        pid,
+                        ready: false,
+                        last_status: None,
+                        alive: Arc::clone(&alive),
+                        keep_write,
+                        keep_read,
+                    });
+                    st.update_status("等待 ChatGPT 启动完成…");
+                }
+                if let Some(since) = process_start(pid)
+                    && let Some(w) = &self.ivars().state.borrow().watcher
+                {
+                    w.update_since(since);
+                }
+                self.watch_bridge_exit(pid, alive);
+                self.wait_for_sidebar(pid);
+            }
+            Err(err) => {
+                log_line(&format!("launch chatgpt failed: {err}"));
+                let mut st = self.ivars().state.borrow_mut();
+                st.pending_open_url = None;
+                st.fail("启动失败");
+            }
+        }
+    }
+
+    fn watch_bridge_exit(&self, pid: i32, alive: Arc<AtomicBool>) {
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                if !alive.load(Ordering::SeqCst) {
+                    return;
+                }
+                if process_start(pid).is_none() {
+                    run_on_main(move || {
+                        with_delegate(|d| {
+                            let old = {
+                                let mut st = d.ivars().state.borrow_mut();
+                                if st.bridge.as_ref().is_some_and(|b| b.pid == pid) {
+                                    st.bridge.take()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(mut b) = old {
+                                b.alive.store(false, Ordering::SeqCst);
+                                b.controller.stop();
+                                let _ = b.child.wait();
+                                let mut st = d.ivars().state.borrow_mut();
+                                if !st.pending && !st.quitting {
+                                    st.observed_pid = None;
+                                    st.reflect_desktop();
+                                }
+                            }
+                        });
+                    });
+                    return;
+                }
+            }
+        });
+    }
+
+    fn wait_for_sidebar(&self, pid: i32) {
+        let still_ours = {
+            let st = self.ivars().state.borrow();
+            !st.quitting && st.bridge.as_ref().is_some_and(|b| b.pid == pid)
+        };
+        if !still_ours {
+            return;
+        }
+        let target = current_session().filter(|s| s.pid == pid);
+        let Some(target) = target else {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(1));
+                run_on_main(move || {
+                    with_delegate(|d| d.wait_for_sidebar(pid));
+                });
+            });
+            return;
+        };
+        thread::spawn(move || {
+            let phase = desktop_phase(target);
+            run_on_main(move || {
+                with_delegate(|d| {
+                    match phase {
+                        DesktopPhase::Ready => {
+                            let open_url = {
+                                let mut st = d.ivars().state.borrow_mut();
+                                if st.quitting || st.bridge.as_ref().is_none_or(|b| b.pid != pid) {
+                                    return;
+                                }
+                                if let Some(w) = &st.watcher {
+                                    w.update_since(target.since);
+                                }
+                                if let Some(b) = st.bridge.as_mut() {
+                                    b.ready = true;
+                                    b.controller.mark_ready();
+                                }
+                                if let Some(snap) = st.latest_snapshot.clone() {
+                                    st.push_snapshot_to_bridge(&snap);
+                                }
+                                st.pending_open_url.take()
+                            };
+                            if let Some(url) = open_url {
+                                open_url_in_chatgpt(&url, || {
+                                    run_on_main(|| {
+                                        with_delegate(|d2| {
+                                            d2.ivars().state.borrow().update_status("打开会话失败");
+                                        });
+                                    });
+                                });
+                            }
+                        }
+                        DesktopPhase::Updating => {
+                            let st = d.ivars().state.borrow();
+                            if st.bridge.as_ref().is_some_and(|b| b.pid == pid) {
+                                st.update_status("ChatGPT 正在更新");
+                            }
+                        }
+                        DesktopPhase::Starting => {
+                            thread::spawn(move || {
+                                thread::sleep(Duration::from_secs(1));
+                                run_on_main(move || {
+                                    with_delegate(|d2| d2.wait_for_sidebar(pid));
+                                });
+                            });
+                        }
+                    }
+                });
+            });
+        });
+    }
+}
+
+static SIGTERM_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn sigterm_handler(_sig: libc::c_int) {
+    let fd = SIGTERM_WRITE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast::<c_void>(), 1);
+        }
+    }
+}
+
+fn install_sigterm_handler() {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    unsafe {
+        libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+        let flags = libc::fcntl(fds[1], libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        SIGTERM_WRITE_FD.store(fds[1], Ordering::Release);
+        libc::signal(libc::SIGTERM, sigterm_handler as *const () as libc::sighandler_t);
+    }
+    let read_fd = fds[0];
+    thread::Builder::new()
+        .name("sigterm-listener".to_string())
+        .spawn(move || {
+            let mut byte = [0u8; 1];
+            loop {
+                let n = unsafe {
+                    libc::read(read_fd, byte.as_mut_ptr().cast::<c_void>(), 1)
+                };
+                if n > 0 {
+                    run_on_main(|| {
+                        with_delegate(|d| {
+                            let app = NSApplication::sharedApplication(d.mtm());
+                            app.terminate(None);
+                        });
+                    });
+                    break;
+                }
+                if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            unsafe {
+                libc::close(read_fd);
+            }
+        })
+        .ok();
+}
+
+pub fn run_app() {
+    install_sigterm_handler();
+    let mtm = MainThreadMarker::new().expect("UI must start on main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    let mode = load_mode_pref();
+    let state = Rc::new(RefCell::new(AppState {
+        mtm,
+        status_item: None,
+        menu: None,
+        status_row: None,
+        connect_row: None,
+        recent_header: None,
+        session_rows: Vec::new(),
+        displayed_sessions: Vec::new(),
+        mode_rows: Vec::new(),
+        autostart_row: None,
+        mode,
+        menu_open: false,
+        watcher: None,
+        latest_snapshot: None,
+        watcher_error: false,
+        bridge: None,
+        pending_open_url: None,
+        observed_pid: None,
+        cached_install: None,
+        refreshing_install: false,
+        offered: None,
+        pending: false,
+        checking_idle: false,
+        quitting: false,
+        countdown: RestartCountdown::default(),
+        notice: None,
+        timer: None,
+    }));
+
+    let delegate = mtm.alloc::<ProjectMenuDelegate>().set_ivars(DelegateIvars { state });
+    let delegate: Retained<ProjectMenuDelegate> = unsafe { msg_send![super(delegate), init] };
+    GLOBAL_DELEGATE.with(|cell| {
+        *cell.borrow_mut() = Some(delegate.clone());
+    });
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+}

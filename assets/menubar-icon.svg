@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <!-- Symmetric rounded hexagon outline referencing Codex geometry without copying OpenAI swirl -->
+  <polygon
+    points="18,3 31,10.5 31,25.5 18,33 5,25.5 5,10.5"
+    stroke="#000000"
+    stroke-width="2.6"
+    stroke-linejoin="round"
+  />
+  <!-- Three sorted project/session bars -->
+  <path d="M10.8 14H19.0" stroke="#000000" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M10.8 18.4H16.8" stroke="#000000" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M10.8 22.8H14.6" stroke="#000000" stroke-width="2.5" stroke-linecap="round"/>
+  <!-- Minimalist upward sort arrow -->
+  <path d="M23.5 23.0V13.4" stroke="#000000" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M20.4 16.5L23.5 13.4L26.6 16.5" stroke="#000000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
