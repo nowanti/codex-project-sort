@@ -2,7 +2,9 @@ use crate::core::countdown::{DesktopPhase, DesktopSession, UpdatePlan};
 use crate::core::model::{CHATGPT_APP_PATH, CHATGPT_BUNDLE_ID};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
@@ -27,6 +29,65 @@ pub fn process_start(pid: i32) -> Option<i64> {
         Some(info.pbi_start_tvsec as i64)
     } else {
         None
+    }
+}
+
+pub fn singleton_lock_held_at(lock_path: &Path) -> bool {
+    let Ok(target) = fs::read_link(lock_path) else {
+        return false;
+    };
+    let Some(target_str) = target.to_str() else {
+        return false;
+    };
+    let Some((_, pid_str)) = target_str.rsplit_once('-') else {
+        return false;
+    };
+    let Ok(pid) = pid_str.parse::<i32>() else {
+        return false;
+    };
+    pid > 0 && process_start(pid).is_some()
+}
+
+pub fn is_codex_singleton_lock_held() -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    singleton_lock_held_at(&home.join("Library/Application Support/Codex/SingletonLock"))
+}
+
+pub struct SingleInstanceLock {
+    _file: File,
+}
+
+impl SingleInstanceLock {
+    pub fn try_acquire(lock_path: &Path) -> io::Result<Option<Self>> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret == 0 {
+            return Ok(Some(Self { _file: file }));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+
+    pub fn try_acquire_default() -> io::Result<Option<Self>> {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "HOME unavailable"));
+        };
+        Self::try_acquire(&home.join("Library/Application Support/CodexProjectSort/app.lock"))
     }
 }
 

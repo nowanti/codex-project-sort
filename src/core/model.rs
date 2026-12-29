@@ -173,6 +173,19 @@ pub enum BridgeStatus {
     Mismatch,
 }
 
+impl BridgeStatus {
+    pub fn rank(self) -> u8 {
+        match self {
+            BridgeStatus::Verified => 5,
+            BridgeStatus::Sorted => 4,
+            BridgeStatus::Manual => 3,
+            BridgeStatus::Mismatch => 2,
+            BridgeStatus::Unsupported => 1,
+            BridgeStatus::Waiting => 0,
+        }
+    }
+}
+
 pub fn stamp_ms(value: i64) -> i64 {
     if value > 0 && value < 100_000_000_000 {
         value.saturating_mul(1000)

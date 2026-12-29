@@ -1,38 +1,84 @@
 use crate::core::model::BridgeStatus;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FAST_INTERVAL: Duration = Duration::from_millis(1600);
-const IDLE_INTERVAL: Duration = Duration::from_millis(10_000);
+const IDLE_INTERVAL: Duration = Duration::from_secs(30);
 const CMD_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONNECT_ATTEMPTS: u32 = 3;
+const CONNECT_RETRY_BASE: Duration = Duration::from_millis(1500);
+const UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(60);
+const BINDING_NAME: &str = "__codexProjectSortNotify";
 
 pub const SIDEBAR_JS: &str = include_str!("../../assets/sidebar.js");
+
+pub(crate) type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Debug, Default)]
+pub(crate) struct ConnectRetryState {
+    pub attempts: u32,
+    pub next_retry_at: Option<Instant>,
+}
+
+impl ConnectRetryState {
+    pub fn is_exhausted(&self) -> bool {
+        self.attempts >= MAX_CONNECT_ATTEMPTS
+    }
+
+    pub fn should_wait(&self, now: Instant) -> bool {
+        self.next_retry_at.is_some_and(|at| now < at)
+    }
+
+    pub fn record_failure(&mut self, now: Instant) -> bool {
+        self.attempts = self.attempts.saturating_add(1);
+        if self.attempts < MAX_CONNECT_ATTEMPTS {
+            let factor = 1u32 << (self.attempts - 1);
+            self.next_retry_at = Some(now + CONNECT_RETRY_BASE * factor);
+            false
+        } else {
+            self.next_retry_at = Some(now + UNSUPPORTED_COOLDOWN);
+            true
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.attempts = 0;
+        self.next_retry_at = None;
+    }
+}
 
 pub struct CdpClient {
     seq: AtomicU64,
     writer: Arc<Mutex<File>>,
     pending: Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>,
     detached: Arc<Mutex<Vec<String>>>,
+    invalidated: Arc<Mutex<Vec<String>>>,
     closed: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
 }
 
 impl CdpClient {
     pub fn new(write_pipe: File, read_pipe: File) -> Self {
+        Self::with_wake(write_pipe, read_pipe, None)
+    }
+
+    pub fn with_wake(write_pipe: File, read_pipe: File, on_wake: Option<WakeCallback>) -> Self {
         let pending: Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let detached: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let invalidated: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicBool::new(false));
 
         let p_clone = Arc::clone(&pending);
         let d_clone = Arc::clone(&detached);
+        let i_clone = Arc::clone(&invalidated);
         let c_clone = Arc::clone(&closed);
 
         let reader_thread = thread::Builder::new()
@@ -69,15 +115,69 @@ impl CdpClient {
                                         let _ = tx.send(Ok(res));
                                     }
                                 }
-                            } else if msg.get("method").and_then(Value::as_str)
-                                == Some("Target.detachedFromTarget")
-                                && let Some(sid) = msg
-                                    .get("params")
-                                    .and_then(|p| p.get("sessionId"))
-                                    .and_then(Value::as_str)
-                                && let Ok(mut list) = d_clone.lock()
-                            {
-                                list.push(sid.to_string());
+                            } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                                let mut should_wake = false;
+                                match method {
+                                    "Target.detachedFromTarget" => {
+                                        if let Some(sid) = msg
+                                            .get("params")
+                                            .and_then(|p| p.get("sessionId"))
+                                            .and_then(Value::as_str)
+                                            && let Ok(mut list) = d_clone.lock()
+                                        {
+                                            list.push(sid.to_string());
+                                            should_wake = true;
+                                        }
+                                    }
+                                    "Target.targetCreated" | "Target.targetInfoChanged" => {
+                                        if let Some(info) =
+                                            msg.get("params").and_then(|p| p.get("targetInfo"))
+                                        {
+                                            let kind = info
+                                                .get("type")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            let url = info
+                                                .get("url")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            if kind == "page" && url.starts_with("app://-/") {
+                                                should_wake = true;
+                                            }
+                                        }
+                                    }
+                                    "Target.targetDestroyed" => {
+                                        should_wake = true;
+                                    }
+                                    "Runtime.executionContextDestroyed"
+                                    | "Runtime.executionContextsCleared" => {
+                                        if let Some(sid) =
+                                            msg.get("sessionId").and_then(Value::as_str)
+                                            && let Ok(mut list) = i_clone.lock()
+                                        {
+                                            list.push(sid.to_string());
+                                            should_wake = true;
+                                        }
+                                    }
+                                    "Runtime.bindingCalled" => {
+                                        let name = msg
+                                            .get("params")
+                                            .and_then(|p| p.get("name"))
+                                            .and_then(Value::as_str);
+                                        if name == Some(BINDING_NAME)
+                                            && msg
+                                                .get("sessionId")
+                                                .and_then(Value::as_str)
+                                                .is_some()
+                                        {
+                                            should_wake = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if should_wake && let Some(wake) = &on_wake {
+                                    wake();
+                                }
                             }
                         }
                     }
@@ -88,6 +188,9 @@ impl CdpClient {
                         let _ = tx.send(Err("closed".to_string()));
                     }
                 }
+                if let Some(wake) = &on_wake {
+                    wake();
+                }
             })
             .ok();
 
@@ -96,6 +199,7 @@ impl CdpClient {
             writer: Arc::new(Mutex::new(write_pipe)),
             pending,
             detached,
+            invalidated,
             closed,
             reader_thread,
         }
@@ -110,6 +214,17 @@ impl CdpClient {
             .lock()
             .map(|mut list| std::mem::take(&mut *list))
             .unwrap_or_default()
+    }
+
+    pub fn drain_invalidated(&self) -> Vec<String> {
+        self.invalidated
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default()
+    }
+
+    pub fn enable_target_discovery(&self) {
+        let _ = self.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
     }
 
     pub fn send(
@@ -192,10 +307,18 @@ impl CdpClient {
             json!({ "targetId": target_id, "flatten": true }),
             None,
         )?;
-        res.get("sessionId")
+        let sid = res
+            .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| "missing sessionId".to_string())
+            .ok_or_else(|| "missing sessionId".to_string())?;
+        let _ = self.send("Runtime.enable", json!({}), Some(&sid));
+        let _ = self.send(
+            "Runtime.addBinding",
+            json!({ "name": BINDING_NAME }),
+            Some(&sid),
+        );
+        Ok(sid)
     }
 
     pub fn evaluate(&self, session_id: &str, expression: &str) -> Result<Value, String> {
@@ -315,13 +438,14 @@ impl CdpClient {
 struct ViewState {
     sid: String,
     object_id: Option<String>,
-    checked: bool,
+    retry: ConnectRetryState,
     last_key: Option<String>,
 }
 
 pub struct ProjectBridge {
     client: CdpClient,
     views: HashMap<String, ViewState>,
+    discovery_enabled: bool,
 }
 
 impl ProjectBridge {
@@ -329,6 +453,7 @@ impl ProjectBridge {
         Self {
             client,
             views: HashMap::new(),
+            discovery_enabled: false,
         }
     }
 
@@ -341,8 +466,21 @@ impl ProjectBridge {
     }
 
     pub fn tick(&mut self, ids: &[String]) -> BridgeStatus {
+        if !self.discovery_enabled {
+            self.discovery_enabled = true;
+            self.client.enable_target_discovery();
+        }
         for detached_sid in self.client.drain_detached() {
             self.views.retain(|_, v| v.sid != detached_sid);
+        }
+        for invalidated_sid in self.client.drain_invalidated() {
+            for v in self.views.values_mut() {
+                if v.sid == invalidated_sid {
+                    v.object_id = None;
+                    v.last_key = None;
+                    v.retry.reset();
+                }
+            }
         }
         let Ok(targets) = self.client.windows() else {
             return if self.client.is_closed() {
@@ -351,6 +489,19 @@ impl ProjectBridge {
                 BridgeStatus::Waiting
             };
         };
+        let live_ids: HashSet<&str> = targets.iter().map(|(tid, _)| tid.as_str()).collect();
+        let stale_ids: Vec<String> = self
+            .views
+            .keys()
+            .filter(|tid| !live_ids.contains(tid.as_str()))
+            .cloned()
+            .collect();
+        for tid in stale_ids {
+            if let Some(v) = self.views.remove(&tid) {
+                self.client.detach(&v.sid);
+            }
+        }
+
         let ids_key = serde_json::to_string(ids).unwrap_or_default();
         let mut best = BridgeStatus::Waiting;
 
@@ -366,7 +517,7 @@ impl ProjectBridge {
                     ViewState {
                         sid: new_sid.clone(),
                         object_id: None,
-                        checked: false,
+                        retry: ConnectRetryState::default(),
                         last_key: None,
                     },
                 );
@@ -374,10 +525,10 @@ impl ProjectBridge {
             };
 
             let step = (|| -> Result<Option<BridgeStatus>, String> {
-                let (obj_id_opt, checked) = {
-                    let v = self.views.get(&target_id).unwrap();
-                    (v.object_id.clone(), v.checked)
-                };
+                let obj_id_opt = self
+                    .views
+                    .get(&target_id)
+                    .and_then(|v| v.object_id.clone());
                 let object_id = if let Some(oid) = obj_id_opt {
                     oid
                 } else {
@@ -388,21 +539,34 @@ impl ProjectBridge {
                     if ready.as_bool() != Some(true) {
                         return Ok(None);
                     }
-                    if checked {
-                        return Ok(Some(BridgeStatus::Unsupported));
+                    let now = Instant::now();
+                    if let Some(v) = self.views.get(&target_id)
+                        && v.retry.should_wait(now)
+                    {
+                        return Ok(if v.retry.is_exhausted() {
+                            Some(BridgeStatus::Unsupported)
+                        } else {
+                            None
+                        });
                     }
                     match self.client.connect_view(&sid)? {
                         Some(oid) => {
                             if let Some(v) = self.views.get_mut(&target_id) {
                                 v.object_id = Some(oid.clone());
+                                v.retry.reset();
                             }
                             oid
                         }
                         None => {
-                            if let Some(v) = self.views.get_mut(&target_id) {
-                                v.checked = true;
-                            }
-                            return Ok(Some(BridgeStatus::Unsupported));
+                            let exhausted = self
+                                .views
+                                .get_mut(&target_id)
+                                .is_some_and(|v| v.retry.record_failure(Instant::now()));
+                            return Ok(if exhausted {
+                                Some(BridgeStatus::Unsupported)
+                            } else {
+                                None
+                            });
                         }
                     }
                 };
@@ -454,7 +618,7 @@ impl ProjectBridge {
 
             match step {
                 Ok(Some(st)) => {
-                    if best != BridgeStatus::Verified {
+                    if st.rank() > best.rank() {
                         best = st;
                     }
                 }
@@ -488,6 +652,7 @@ impl ProjectBridge {
 
 pub enum BridgeCmd {
     Ready,
+    Wake,
     Apply { ids: Vec<String>, missing: usize },
     Stop,
 }
@@ -498,20 +663,30 @@ pub struct BridgeController {
 }
 
 impl BridgeController {
-    pub fn start<F>(write_pipe: File, read_pipe: File, on_status: F) -> Self
+    pub fn start<F, C>(write_pipe: File, read_pipe: File, on_status: F, on_closed: C) -> Self
     where
         F: Fn(BridgeStatus, usize) + Send + 'static,
+        C: FnOnce() + Send + 'static,
     {
         let (tx, rx): (Sender<BridgeCmd>, Receiver<BridgeCmd>) = mpsc::channel();
+        let wake_tx = tx.clone();
+        let wake_cb: WakeCallback = Arc::new(move || {
+            let _ = wake_tx.send(BridgeCmd::Wake);
+        });
         let join = thread::Builder::new()
             .name("bridge-controller".to_string())
             .spawn(move || {
-                let mut bridge = ProjectBridge::new(CdpClient::new(write_pipe, read_pipe));
+                let mut bridge = ProjectBridge::new(CdpClient::with_wake(
+                    write_pipe,
+                    read_pipe,
+                    Some(wake_cb),
+                ));
                 let mut ready = false;
                 let mut ids: Option<Vec<String>> = None;
                 let mut missing: usize = 0;
                 let mut last_status = BridgeStatus::Waiting;
                 let mut last_emitted: Option<(BridgeStatus, usize)> = None;
+                let mut on_closed = Some(on_closed);
 
                 loop {
                     let wait = if ready && last_status == BridgeStatus::Verified {
@@ -527,6 +702,7 @@ impl BridgeController {
                         Ok(BridgeCmd::Ready) => {
                             ready = true;
                         }
+                        Ok(BridgeCmd::Wake) => {}
                         Ok(BridgeCmd::Apply {
                             ids: next_ids,
                             missing: next_missing,
@@ -546,6 +722,7 @@ impl BridgeController {
                             BridgeCmd::Ready => {
                                 ready = true;
                             }
+                            BridgeCmd::Wake => {}
                             BridgeCmd::Apply {
                                 ids: next_ids,
                                 missing: next_missing,
@@ -558,11 +735,21 @@ impl BridgeController {
 
                     if bridge.is_closed() {
                         bridge.close();
+                        if let Some(cb) = on_closed.take() {
+                            cb();
+                        }
                         return;
                     }
                     if ready && let Some(list) = ids.as_deref() {
                         let st = bridge.tick(list);
                         last_status = st;
+                        if bridge.is_closed() {
+                            bridge.close();
+                            if let Some(cb) = on_closed.take() {
+                                cb();
+                            }
+                            return;
+                        }
                         if last_emitted != Some((st, missing)) {
                             last_emitted = Some((st, missing));
                             on_status(st, missing);

@@ -10,6 +10,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+const LOCAL_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+
 pub enum WatcherCmd {
     UpdateSince(i64),
     Refresh,
@@ -17,8 +19,13 @@ pub enum WatcherCmd {
     Shutdown,
 }
 
+enum WatcherMsg {
+    Cmd(WatcherCmd),
+    Remote(RemoteEvent),
+}
+
 pub struct WatcherHandle {
-    cmd_tx: Sender<WatcherCmd>,
+    msg_tx: Sender<WatcherMsg>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -33,30 +40,31 @@ impl WatcherHandle {
         F: Fn(WatcherSnapshot) + Send + 'static,
         E: Fn() + Send + 'static,
     {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let worker_tx = msg_tx.clone();
         let join = thread::Builder::new()
             .name("project-watcher".to_string())
             .spawn(move || {
-                run_loop(&codex_home, initial_since, cmd_rx, on_snapshot, on_error);
+                run_loop(&codex_home, initial_since, msg_rx, worker_tx, on_snapshot, on_error);
             })
             .ok();
-        Self { cmd_tx, join }
+        Self { msg_tx, join }
     }
 
     pub fn update_since(&self, since: i64) {
-        let _ = self.cmd_tx.send(WatcherCmd::UpdateSince(since));
+        let _ = self.msg_tx.send(WatcherMsg::Cmd(WatcherCmd::UpdateSince(since)));
     }
 
     pub fn refresh(&self) {
-        let _ = self.cmd_tx.send(WatcherCmd::Refresh);
+        let _ = self.msg_tx.send(WatcherMsg::Cmd(WatcherCmd::Refresh));
     }
 
     pub fn wake(&self) {
-        let _ = self.cmd_tx.send(WatcherCmd::Wake);
+        let _ = self.msg_tx.send(WatcherMsg::Cmd(WatcherCmd::Wake));
     }
 
     pub fn stop(mut self) {
-        let _ = self.cmd_tx.send(WatcherCmd::Shutdown);
+        let _ = self.msg_tx.send(WatcherMsg::Cmd(WatcherCmd::Shutdown));
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -129,14 +137,14 @@ fn build_snapshot(
 fn run_loop<F, E>(
     codex_home: &Path,
     initial_since: i64,
-    cmd_rx: Receiver<WatcherCmd>,
+    msg_rx: Receiver<WatcherMsg>,
+    msg_tx: Sender<WatcherMsg>,
     on_snapshot: F,
     on_error: E,
 ) where
     F: Fn(WatcherSnapshot),
     E: Fn(),
 {
-    let (remote_tx, remote_rx) = mpsc::channel::<RemoteEvent>();
     let mut workers: HashMap<String, RemoteWorker> = HashMap::new();
     let mut local = LocalCollector::new();
     let mut samples: HashMap<String, Vec<ThreadSample>> = HashMap::new();
@@ -153,40 +161,72 @@ fn run_loop<F, E>(
     let mut last_local_poll: Option<Instant> = None;
     let mut force_settings = true;
     let mut force_local = true;
+    let mut first_pass = true;
 
     log_line(&format!("watch started (one=false, since={initial_since})"));
 
     loop {
         let mut recompute = false;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                WatcherCmd::Shutdown => {
+        let mut queued: Vec<WatcherMsg> = Vec::new();
+        if first_pass {
+            first_pass = false;
+        } else {
+            let wait_dur = if force_settings || force_local {
+                Duration::ZERO
+            } else if wanted.contains("local") {
+                match last_local_poll {
+                    Some(t) => LOCAL_POLL_INTERVAL.saturating_sub(t.elapsed()),
+                    None => Duration::ZERO,
+                }
+            } else {
+                LOCAL_POLL_INTERVAL
+            };
+            match msg_rx.recv_timeout(wait_dur) {
+                Ok(msg) => queued.push(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     for (_, worker) in workers.drain() {
                         worker.stop();
                     }
                     return;
                 }
-                WatcherCmd::UpdateSince(since) => {
+            }
+        }
+        while let Ok(msg) = msg_rx.try_recv() {
+            queued.push(msg);
+        }
+
+        let mut remote_events: Vec<RemoteEvent> = Vec::new();
+        for msg in queued {
+            match msg {
+                WatcherMsg::Cmd(WatcherCmd::Shutdown) => {
+                    for (_, worker) in workers.drain() {
+                        worker.stop();
+                    }
+                    return;
+                }
+                WatcherMsg::Cmd(WatcherCmd::UpdateSince(since)) => {
                     if desktop_since != since {
                         desktop_since = since;
                         last_evaluated_sig = None;
                         recompute = true;
                     }
                 }
-                WatcherCmd::Refresh => {
+                WatcherMsg::Cmd(WatcherCmd::Refresh) => {
                     force_settings = true;
                     force_local = true;
                     for worker in workers.values() {
                         worker.request_force();
                     }
                 }
-                WatcherCmd::Wake => {
+                WatcherMsg::Cmd(WatcherCmd::Wake) => {
                     force_settings = true;
                     force_local = true;
                     for worker in workers.values() {
                         worker.wake();
                     }
                 }
+                WatcherMsg::Remote(ev) => remote_events.push(ev),
             }
         }
 
@@ -233,10 +273,13 @@ fn run_loop<F, E>(
                             Some(_) => false,
                         };
                         if needs_spawn {
-                            let w = RemoteWorker::spawn(
+                            let tx = msg_tx.clone();
+                            let w = RemoteWorker::spawn_with_callback(
                                 host_info.clone(),
-                                remote_tx.clone(),
                                 false,
+                                move |ev| {
+                                    let _ = tx.send(WatcherMsg::Remote(ev));
+                                },
                             );
                             workers.insert(host_id.clone(), w);
                         }
@@ -261,8 +304,7 @@ fn run_loop<F, E>(
 
         // 2. Poll local DB every 1.5s (skips SQLite open if file signature unchanged).
         let should_poll_local = force_local
-            || last_local_poll
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500));
+            || last_local_poll.is_none_or(|t| t.elapsed() >= LOCAL_POLL_INTERVAL);
         if should_poll_local && wanted.contains("local") {
             let forced = force_local;
             force_local = false;
@@ -286,7 +328,7 @@ fn run_loop<F, E>(
         }
 
         // 3. Drain remote worker events.
-        while let Ok(ev) = remote_rx.try_recv() {
+        for ev in remote_events {
             match ev {
                 RemoteEvent::Snapshot { host_id, rows } => {
                     received.insert(host_id.clone());
@@ -327,7 +369,6 @@ fn run_loop<F, E>(
         }
 
         let _ = hosts;
-        std::thread::sleep(Duration::from_millis(250));
     }
 }
 

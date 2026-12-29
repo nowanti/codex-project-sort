@@ -317,7 +317,106 @@ fn macos_sparkle_session_url_and_login_item() {
     assert!(!is_enabled_at(&plist_path, &exec_path));
     set_enabled_at(&plist_path, &exec_path, true).unwrap();
     assert!(is_enabled_at(&plist_path, &exec_path));
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     set_enabled_at(&plist_path, &exec_path, false).unwrap();
     assert!(!is_enabled_at(&plist_path, &exec_path));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bridge_status_rank_and_retry_state() {
+    use crate::core::bridge::ConnectRetryState;
+    use crate::core::model::BridgeStatus;
+    use std::time::{Duration, Instant};
+
+    assert!(BridgeStatus::Verified.rank() > BridgeStatus::Sorted.rank());
+    assert!(BridgeStatus::Sorted.rank() > BridgeStatus::Manual.rank());
+    assert!(BridgeStatus::Manual.rank() > BridgeStatus::Mismatch.rank());
+    assert!(BridgeStatus::Mismatch.rank() > BridgeStatus::Unsupported.rank());
+    assert!(BridgeStatus::Unsupported.rank() > BridgeStatus::Waiting.rank());
+
+    let t0 = Instant::now();
+    let mut retry = ConnectRetryState::default();
+    assert!(!retry.is_exhausted());
+    assert!(!retry.should_wait(t0));
+
+    assert!(!retry.record_failure(t0));
+    assert!(!retry.is_exhausted());
+    assert!(retry.should_wait(t0 + Duration::from_millis(500)));
+    assert!(!retry.should_wait(t0 + Duration::from_millis(1600)));
+
+    assert!(!retry.record_failure(t0));
+    assert!(retry.should_wait(t0 + Duration::from_millis(2500)));
+    assert!(!retry.should_wait(t0 + Duration::from_millis(3100)));
+
+    assert!(retry.record_failure(t0));
+    assert!(retry.is_exhausted());
+    assert!(retry.should_wait(t0 + Duration::from_secs(30)));
+    assert!(!retry.should_wait(t0 + Duration::from_secs(61)));
+
+    retry.reset();
+    assert!(!retry.is_exhausted());
+    assert!(!retry.should_wait(t0));
+    assert_eq!(retry.attempts, 0);
+}
+
+#[test]
+fn remote_control_force_wakeup_no_loss() {
+    use crate::core::remote::WorkerControl;
+    use std::time::{Duration, Instant};
+
+    let ctrl = WorkerControl::new();
+    let (mut seen_wake, mut seen_force) = ctrl.snapshot_seqs();
+
+    ctrl.signal_force();
+    let t0 = Instant::now();
+    assert!(!ctrl.wait_timeout(Duration::from_secs(5), &mut seen_wake, &mut seen_force));
+    assert!(t0.elapsed() < Duration::from_millis(250));
+    assert_eq!(seen_force, 1);
+
+    ctrl.signal_wake();
+    let t1 = Instant::now();
+    assert!(!ctrl.wait_timeout(Duration::from_secs(5), &mut seen_wake, &mut seen_force));
+    assert!(t1.elapsed() < Duration::from_millis(250));
+    assert_eq!(seen_wake, 1);
+
+    ctrl.signal_stop();
+    let t2 = Instant::now();
+    assert!(ctrl.wait_timeout(Duration::from_secs(5), &mut seen_wake, &mut seen_force));
+    assert!(t2.elapsed() < Duration::from_millis(250));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_singleton_lock_and_single_instance_guard() {
+    use crate::platform::macos::lifecycle::{SingleInstanceLock, singleton_lock_held_at};
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("locks");
+    let singleton = dir.join("SingletonLock");
+    assert!(!singleton_lock_held_at(&singleton));
+
+    symlink(format!("local-{}", std::process::id()), &singleton).unwrap();
+    assert!(singleton_lock_held_at(&singleton));
+    let _ = fs::remove_file(&singleton);
+
+    symlink("local-99999999", &singleton).unwrap();
+    assert!(!singleton_lock_held_at(&singleton));
+
+    let app_lock = dir.join("app.lock");
+    let first = SingleInstanceLock::try_acquire(&app_lock).unwrap();
+    assert!(first.is_some());
+    let second = SingleInstanceLock::try_acquire(&app_lock).unwrap();
+    assert!(second.is_none());
+    drop(first);
+    let third = SingleInstanceLock::try_acquire(&app_lock).unwrap();
+    assert!(third.is_some());
+    drop(third);
+
     let _ = fs::remove_dir_all(&dir);
 }

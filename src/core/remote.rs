@@ -3,7 +3,6 @@ use crate::core::model::{RemoteHost, ThreadSample, clean_title, stamp_ms};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -157,67 +156,78 @@ pub enum RemoteEvent {
     Attempted { host_id: String },
 }
 
-struct WorkerControl {
-    stop: AtomicBool,
-    wake_seq: Mutex<u64>,
-    force_seq: Mutex<u64>,
+#[derive(Default)]
+struct ControlState {
+    stop: bool,
+    wake_seq: u64,
+    force_seq: u64,
+}
+
+pub(crate) struct WorkerControl {
+    state: Mutex<ControlState>,
     cv: Condvar,
 }
 
 impl WorkerControl {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            stop: AtomicBool::new(false),
-            wake_seq: Mutex::new(0),
-            force_seq: Mutex::new(0),
+            state: Mutex::new(ControlState::default()),
             cv: Condvar::new(),
         }
     }
 
-    fn signal_stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop
+    }
+
+    pub(crate) fn snapshot_seqs(&self) -> (u64, u64) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.wake_seq, st.force_seq)
+    }
+
+    pub(crate) fn signal_stop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stop = true;
         self.cv.notify_all();
     }
 
-    fn signal_wake(&self) {
-        if let Ok(mut seq) = self.wake_seq.lock() {
-            *seq += 1;
-        }
+    pub(crate) fn signal_wake(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.wake_seq = st.wake_seq.saturating_add(1);
         self.cv.notify_all();
     }
 
-    fn signal_force(&self) {
-        if let Ok(mut seq) = self.force_seq.lock() {
-            *seq += 1;
-        }
+    pub(crate) fn signal_force(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.force_seq = st.force_seq.saturating_add(1);
         self.cv.notify_all();
     }
 
-    fn wait_timeout(&self, duration: Duration, seen_wake: &mut u64, seen_force: &mut u64) -> bool {
-        let Ok(guard) = self.wake_seq.lock() else {
-            return self.stop.load(Ordering::SeqCst);
-        };
-        if self.stop.load(Ordering::SeqCst) {
+    pub(crate) fn wait_timeout(
+        &self,
+        duration: Duration,
+        seen_wake: &mut u64,
+        seen_force: &mut u64,
+    ) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stop {
             return true;
         }
-        if *guard != *seen_wake {
-            *seen_wake = *guard;
+        if st.wake_seq != *seen_wake || st.force_seq != *seen_force {
+            *seen_wake = st.wake_seq;
+            *seen_force = st.force_seq;
             return false;
         }
-        if let Ok(fguard) = self.force_seq.lock()
-            && *fguard != *seen_force
-        {
-            *seen_force = *fguard;
-            return false;
-        }
-        let _ = self.cv.wait_timeout(guard, duration);
-        if let Ok(cur) = self.wake_seq.lock() {
-            *seen_wake = *cur;
-        }
-        if let Ok(cur) = self.force_seq.lock() {
-            *seen_force = *cur;
-        }
-        self.stop.load(Ordering::SeqCst)
+        let (next, _) = self
+            .cv
+            .wait_timeout(st, duration)
+            .unwrap_or_else(|e| e.into_inner());
+        *seen_wake = next.wake_seq;
+        *seen_force = next.force_seq;
+        next.stop
     }
 }
 
@@ -229,13 +239,22 @@ pub struct RemoteWorker {
 
 impl RemoteWorker {
     pub fn spawn(host: RemoteHost, events_tx: mpsc::Sender<RemoteEvent>, one_shot: bool) -> Self {
+        Self::spawn_with_callback(host, one_shot, move |ev| {
+            let _ = events_tx.send(ev);
+        })
+    }
+
+    pub fn spawn_with_callback<F>(host: RemoteHost, one_shot: bool, on_event: F) -> Self
+    where
+        F: Fn(RemoteEvent) + Send + 'static,
+    {
         let conn_sig = host.conn_signature();
         let ctrl = Arc::new(WorkerControl::new());
         let worker_ctrl = Arc::clone(&ctrl);
         let handle = thread::Builder::new()
             .name(format!("remote-{}", host.label()))
             .spawn(move || {
-                run_remote_loop(host, worker_ctrl, events_tx, one_shot);
+                run_remote_loop(host, worker_ctrl, on_event, one_shot);
             })
             .ok();
         Self {
@@ -261,7 +280,15 @@ impl RemoteWorker {
     }
 }
 
-fn spawn_ssh(host: &RemoteHost) -> Result<(Child, ChildStdin, Receiver<Option<String>>, Arc<Mutex<String>>), String> {
+type SshHandle = (
+    Child,
+    ChildStdin,
+    Receiver<Option<String>>,
+    Arc<Mutex<String>>,
+    Option<JoinHandle<()>>,
+);
+
+fn spawn_ssh(host: &RemoteHost) -> Result<SshHandle, String> {
     let dest = host
         .destination()
         .ok_or_else(|| "missing ssh destination".to_string())?;
@@ -336,35 +363,38 @@ fn spawn_ssh(host: &RemoteHost) -> Result<(Child, ChildStdin, Receiver<Option<St
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_buf_clone = Arc::clone(&err_buf);
     let label = host.label().to_string();
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
-        let mut chunk = [0u8; 1024];
-        while let Ok(n) = reader.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            let text = String::from_utf8_lossy(&chunk[..n]);
-            for line in text.lines() {
-                let s = line.trim();
-                if !s.is_empty() {
-                    let short: String = s.chars().take(240).collect();
-                    log_line(&format!("worker {label} stderr: {short}"));
-                    if let Ok(mut buf) = err_buf_clone.lock() {
-                        if !buf.is_empty() {
-                            buf.push(' ');
-                        }
-                        buf.push_str(&short);
-                        if buf.len() > 400 {
-                            let tail: String = buf.chars().rev().take(300).collect();
-                            *buf = tail.chars().rev().collect();
+    let stderr_handle = thread::Builder::new()
+        .name(format!("remote-stderr-{label}"))
+        .spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                for line in text.lines() {
+                    let s = line.trim();
+                    if !s.is_empty() {
+                        let short: String = s.chars().take(240).collect();
+                        log_line(&format!("worker {label} stderr: {short}"));
+                        if let Ok(mut buf) = err_buf_clone.lock() {
+                            if !buf.is_empty() {
+                                buf.push(' ');
+                            }
+                            buf.push_str(&short);
+                            if buf.len() > 400 {
+                                let tail: String = buf.chars().rev().take(300).collect();
+                                *buf = tail.chars().rev().collect();
+                            }
                         }
                     }
                 }
             }
-        }
-    });
+        })
+        .ok();
 
-    Ok((child, stdin, line_rx, err_buf))
+    Ok((child, stdin, line_rx, err_buf, stderr_handle))
 }
 
 fn kill_child(mut child: Child) {
@@ -372,27 +402,31 @@ fn kill_child(mut child: Child) {
     let _ = child.wait();
 }
 
-fn run_remote_loop(
+fn run_remote_loop<F>(
     host: RemoteHost,
     ctrl: Arc<WorkerControl>,
-    events_tx: mpsc::Sender<RemoteEvent>,
+    on_event: F,
     one_shot: bool,
-) {
+) where
+    F: Fn(RemoteEvent),
+{
     let label = host.label().to_string();
     let mut failures: u32 = 0;
-    let mut seen_wake = *ctrl.wake_seq.lock().unwrap_or_else(|e| e.into_inner());
-    let mut seen_force = *ctrl.force_seq.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut seen_wake, mut seen_force) = ctrl.snapshot_seqs();
 
-    while !ctrl.stop.load(Ordering::SeqCst) {
+    while !ctrl.is_stopped() {
         let fail_reason = match spawn_ssh(&host) {
             Err(err) => err,
-            Ok((child, mut stdin, line_rx, err_buf)) => {
+            Ok((child, mut stdin, line_rx, err_buf, stderr_handle)) => {
                 let mut connected = false;
                 let mut force_next = true;
                 let reason = loop {
-                    if ctrl.stop.load(Ordering::SeqCst) {
+                    if ctrl.is_stopped() {
                         kill_child(child);
-                        let _ = events_tx.send(RemoteEvent::Disconnected {
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        on_event(RemoteEvent::Disconnected {
                             host_id: host.host_id.clone(),
                         });
                         return;
@@ -405,9 +439,12 @@ fn run_remote_loop(
                     }
                     let deadline = Instant::now() + POLL_TIMEOUT;
                     let response = loop {
-                        if ctrl.stop.load(Ordering::SeqCst) {
+                        if ctrl.is_stopped() {
                             kill_child(child);
-                            let _ = events_tx.send(RemoteEvent::Disconnected {
+                            if let Some(h) = stderr_handle {
+                                let _ = h.join();
+                            }
+                            on_event(RemoteEvent::Disconnected {
                                 host_id: host.host_id.clone(),
                             });
                             return;
@@ -446,15 +483,18 @@ fn run_remote_loop(
                                             log_line(&format!("worker {label} connected"));
                                         }
                                         failures = 0;
-                                        let _ = events_tx.send(RemoteEvent::Snapshot {
+                                        on_event(RemoteEvent::Snapshot {
                                             host_id: host.host_id.clone(),
                                             rows,
                                         });
-                                        let _ = events_tx.send(RemoteEvent::Attempted {
+                                        on_event(RemoteEvent::Attempted {
                                             host_id: host.host_id.clone(),
                                         });
                                         if one_shot {
                                             kill_child(child);
+                                            if let Some(h) = stderr_handle {
+                                                let _ = h.join();
+                                            }
                                             return;
                                         }
                                     }
@@ -470,7 +510,10 @@ fn run_remote_loop(
                     let prev_force = seen_force;
                     if ctrl.wait_timeout(POLL_INTERVAL, &mut seen_wake, &mut seen_force) {
                         kill_child(child);
-                        let _ = events_tx.send(RemoteEvent::Disconnected {
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        on_event(RemoteEvent::Disconnected {
                             host_id: host.host_id.clone(),
                         });
                         return;
@@ -479,6 +522,10 @@ fn run_remote_loop(
                         force_next = true;
                     }
                 };
+                drop(stdin);
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 let stderr_text = err_buf
                     .lock()
                     .map(|s| s.clone())
@@ -491,10 +538,10 @@ fn run_remote_loop(
             }
         };
 
-        let _ = events_tx.send(RemoteEvent::Disconnected {
+        on_event(RemoteEvent::Disconnected {
             host_id: host.host_id.clone(),
         });
-        let _ = events_tx.send(RemoteEvent::Attempted {
+        on_event(RemoteEvent::Attempted {
             host_id: host.host_id.clone(),
         });
 

@@ -56,9 +56,26 @@ pub fn set_enabled_at(plist_path: &Path, exec_path: &Path, enabled: bool) -> io:
         )]),
     );
     dict.insert("RunAtLoad".to_string(), plist::Value::Boolean(true));
-    plist::Value::Dictionary(dict)
-        .to_file_xml(plist_path)
-        .map_err(|e| io::Error::other(format!("write launch agent failed: {e}")))
+    let file_name = plist_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "launch-agent.plist".to_string());
+    let tmp_path = plist_path.with_file_name(format!("{file_name}.tmp.{}", std::process::id()));
+    let write_res = plist::Value::Dictionary(dict)
+        .to_file_xml(&tmp_path)
+        .map_err(|e| io::Error::other(format!("write launch agent failed: {e}")));
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(file) = fs::OpenOptions::new().read(true).open(&tmp_path) {
+        let _ = file.sync_all();
+    }
+    if let Err(err) = fs::rename(&tmp_path, plist_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn is_enabled() -> bool {

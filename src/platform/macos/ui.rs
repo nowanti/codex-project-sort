@@ -11,7 +11,8 @@ use crate::core::model::{
 };
 use crate::core::watcher::WatcherHandle;
 use crate::platform::macos::lifecycle::{
-    PlanDecision, SparkleState, desktop_phase, plan_decide, process_start, screen_available,
+    PlanDecision, SingleInstanceLock, SparkleState, desktop_phase, is_codex_singleton_lock_held,
+    plan_decide, process_start, screen_available,
 };
 use crate::platform::macos::login_item;
 use crate::platform::macos::pipe_process::{spawn_chatgpt, spawn_pipe_keeper};
@@ -43,7 +44,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_TITLE_CHARS: usize = 26;
 const MAX_SESSION_ITEMS: usize = 10;
@@ -229,6 +230,7 @@ struct AppState {
     observed_pid: Option<i32>,
 
     cached_install: Option<SparkleState>,
+    last_install_check: Option<Instant>,
     refreshing_install: bool,
     offered: Option<UpdatePlan>,
 
@@ -572,6 +574,7 @@ define_class!(
 
         #[unsafe(method(appChanged:))]
         fn app_changed(&self, _note: &NSNotification) {
+            self.reap_dead_bridge(None);
             self.sync_changed();
         }
 
@@ -871,6 +874,7 @@ impl ProjectMenuDelegate {
                     let mut st = d.ivars().state.borrow_mut();
                     st.refreshing_install = false;
                     st.cached_install = Some(state);
+                    st.last_install_check = Some(Instant::now());
                 });
             });
         });
@@ -1003,7 +1007,7 @@ impl ProjectMenuDelegate {
     }
 
     fn check_idle(&self) {
-        let (target, busy_state, panel_visible_opt) = {
+        let (target, busy_state, panel_visible_opt, should_read_install) = {
             let mut st = self.ivars().state.borrow_mut();
             if st.quitting || st.pending || st.bridge.is_some() {
                 return;
@@ -1032,7 +1036,12 @@ impl ProjectMenuDelegate {
                 Some(_) => crate::core::countdown::Activity::Idle,
                 None => crate::core::countdown::Activity::Unknown,
             };
-            (target, busy, visible)
+            let should_read_install = st.cached_install.is_none()
+                || st.countdown.request.is_some()
+                || st
+                    .last_install_check
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            (target, busy, visible, should_read_install)
         };
 
         thread::spawn(move || {
@@ -1041,7 +1050,7 @@ impl ProjectMenuDelegate {
             } else {
                 DesktopPhase::Starting
             };
-            let install = if phase == DesktopPhase::Ready {
+            let install = if phase == DesktopPhase::Ready && should_read_install {
                 Some(SparkleState::read_default())
             } else {
                 None
@@ -1053,6 +1062,7 @@ impl ProjectMenuDelegate {
                         st.checking_idle = false;
                         if let Some(ins) = install {
                             st.cached_install = Some(ins);
+                            st.last_install_check = Some(Instant::now());
                         }
                         if st.pending || st.quitting || st.bridge.is_some() {
                             return;
@@ -1068,9 +1078,14 @@ impl ProjectMenuDelegate {
                             st.cancel_countdown();
                             return;
                         }
+                        let effective_install = if phase == DesktopPhase::Ready {
+                            install.or(st.cached_install)
+                        } else {
+                            None
+                        };
                         st.countdown.tick(
                             Some(target),
-                            install.and_then(SparkleState::plan),
+                            effective_install.and_then(SparkleState::plan),
                             phase,
                             busy_state,
                             still_visible,
@@ -1123,6 +1138,7 @@ impl ProjectMenuDelegate {
                         let should_launch = {
                             let mut st = d.ivars().state.borrow_mut();
                             st.cached_install = Some(install);
+                            st.last_install_check = Some(Instant::now());
                             st.pending = false;
                             if st.quitting
                                 || find_chatgpt_app().is_some()
@@ -1156,6 +1172,7 @@ impl ProjectMenuDelegate {
                             return;
                         }
                         st.cached_install = Some(install);
+                        st.last_install_check = Some(Instant::now());
                         if Some(plan) != install.plan() || (st.bridge.is_some() && !plan.is_update()) {
                             st.fail("更新状态有变化，请重新打开菜单");
                             return;
@@ -1222,6 +1239,7 @@ impl ProjectMenuDelegate {
                 with_delegate(|d| {
                     let mut st = d.ivars().state.borrow_mut();
                     st.cached_install = Some(install);
+                    st.last_install_check = Some(Instant::now());
                     if remote_busy {
                         st.fail("远程有任务正在进行，已取消重启");
                         return;
@@ -1285,6 +1303,7 @@ impl ProjectMenuDelegate {
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(if seconds == 0 { 0 } else { 1 }));
             let install = SparkleState::read_default();
+            let lock_held = is_codex_singleton_lock_held();
             run_on_main(move || {
                 with_delegate(|d| {
                     let decision = {
@@ -1293,11 +1312,13 @@ impl ProjectMenuDelegate {
                             return;
                         }
                         st.cached_install = Some(install);
+                        st.last_install_check = Some(Instant::now());
                         let same = process_start(old.pid) == Some(old.since);
                         let other = find_chatgpt_app()
                             .is_some_and(|a| a.processIdentifier() != old.pid || !same);
-                        let dec = plan_decide(plan, &install, same, other, st.bridge.is_some());
-                        (dec, same)
+                        let dec =
+                            plan_decide(plan, &install, same || lock_held, other, st.bridge.is_some());
+                        (dec, same || lock_held)
                     };
                     match decision.0 {
                         PlanDecision::Launch => d.launch_bridge(),
@@ -1368,6 +1389,11 @@ impl ProjectMenuDelegate {
                             });
                         });
                     },
+                    move || {
+                        run_on_main(move || {
+                            with_delegate(|d| d.reap_dead_bridge(Some(pid)));
+                        });
+                    },
                 );
                 {
                     let mut st = self.ivars().state.borrow_mut();
@@ -1401,6 +1427,35 @@ impl ProjectMenuDelegate {
         }
     }
 
+    fn reap_dead_bridge(&self, expected_pid: Option<i32>) {
+        let old = {
+            let mut st = self.ivars().state.borrow_mut();
+            let should_take = st.bridge.as_ref().is_some_and(|b| match expected_pid {
+                Some(pid) => b.pid == pid,
+                None => process_start(b.pid).is_none(),
+            });
+            if should_take {
+                st.bridge.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut b) = old {
+            b.alive.store(false, Ordering::SeqCst);
+            b.controller.stop();
+            if process_start(b.pid).is_none() {
+                let _ = b.child.wait();
+            } else {
+                let _ = b.child.try_wait();
+            }
+            let mut st = self.ivars().state.borrow_mut();
+            if !st.pending && !st.quitting {
+                st.observed_pid = None;
+                st.reflect_desktop();
+            }
+        }
+    }
+
     fn watch_bridge_exit(&self, pid: i32, alive: Arc<AtomicBool>) {
         thread::spawn(move || {
             loop {
@@ -1410,26 +1465,7 @@ impl ProjectMenuDelegate {
                 }
                 if process_start(pid).is_none() {
                     run_on_main(move || {
-                        with_delegate(|d| {
-                            let old = {
-                                let mut st = d.ivars().state.borrow_mut();
-                                if st.bridge.as_ref().is_some_and(|b| b.pid == pid) {
-                                    st.bridge.take()
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(mut b) = old {
-                                b.alive.store(false, Ordering::SeqCst);
-                                b.controller.stop();
-                                let _ = b.child.wait();
-                                let mut st = d.ivars().state.borrow_mut();
-                                if !st.pending && !st.quitting {
-                                    st.observed_pid = None;
-                                    st.reflect_desktop();
-                                }
-                            }
-                        });
+                        with_delegate(|d| d.reap_dead_bridge(Some(pid)));
                     });
                     return;
                 }
@@ -1567,6 +1603,17 @@ fn install_sigterm_handler() {
 }
 
 pub fn run_app() {
+    let _instance_lock = match SingleInstanceLock::try_acquire_default() {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            log_line("another instance is already running; exiting");
+            return;
+        }
+        Err(err) => {
+            log_line(&format!("single-instance lock warning: {err}"));
+            None
+        }
+    };
     install_sigterm_handler();
     let mtm = MainThreadMarker::new().expect("UI must start on main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -1593,6 +1640,7 @@ pub fn run_app() {
         pending_open_url: None,
         observed_pid: None,
         cached_install: None,
+        last_install_check: None,
         refreshing_install: false,
         offered: None,
         pending: false,

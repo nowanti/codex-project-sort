@@ -22,14 +22,30 @@ function() {
     a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((k, i) => k === b[i]));
   const manual = () =>
     (signals.get(sortKey)?.get() ?? signals.get(prefKey)?.get()?.projectSortMode) === 'manual';
+  let lastManual = manual();
+
+  const notify = () => {
+    const fn = globalThis.__codexProjectSortNotify;
+    if (typeof fn !== 'function') return;
+    try {
+      fn('state');
+    } catch {}
+  };
 
   const refresh = () => {
     if (stopped) return;
     const current = order.get();
+    const curManual = manual();
+    const manualChanged = curManual !== lastManual;
+    if (manualChanged) lastManual = curManual;
+    const externalOrderChange = applied !== undefined && !same(current, applied);
     if (!same(current, applied)) base = current;
-    if (!Array.isArray(base)) return;
+    if (!Array.isArray(base)) {
+      if (manualChanged) notify();
+      return;
+    }
     let next = base;
-    if (!manual() && ids.length) {
+    if (!curManual && ids.length) {
       const allowed = new Set(ids.map((id) => prefix + id));
       const existing = new Set(base);
       const sorted = Array.from(allowed).filter((k) => existing.has(k));
@@ -40,6 +56,7 @@ function() {
       applied = next;
       order.set(next);
     }
+    if (manualChanged || externalOrderChange) notify();
   };
 
   const unsub = Array.from(signals.values(), (s) => s.subscribe(() => queueMicrotask(refresh)));
