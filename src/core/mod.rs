@@ -7,3 +7,4 @@ pub mod model;
 pub mod ranking;
 pub mod remote;
 pub mod watcher;
+pub mod ws;

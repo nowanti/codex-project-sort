@@ -22,7 +22,5 @@
     <true/>
     <key>LSMultipleInstancesProhibited</key>
     <true/>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>由 Codex 项目排序启动的 ChatGPT 需要与“电脑操作”组件通信，才能按你的指令操作应用并在任务结束时恢复锁屏。</string>
 </dict>
 </plist>

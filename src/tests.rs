@@ -420,3 +420,141 @@ fn macos_singleton_lock_and_single_instance_guard() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parse_port_file_validation() {
+    use crate::core::bridge::parse_port_file_content;
+
+    assert_eq!(
+        parse_port_file_content("49664\n/devtools/browser/abc-123\n"),
+        Some((49664, "/devtools/browser/abc-123".to_string()))
+    );
+    assert_eq!(
+        parse_port_file_content("12345\r\n/devtools/browser/xyz"),
+        Some((12345, "/devtools/browser/xyz".to_string()))
+    );
+    assert_eq!(parse_port_file_content("0\n/devtools/browser/abc"), None);
+    assert_eq!(parse_port_file_content("49664\n/not-browser/abc"), None);
+    assert_eq!(parse_port_file_content("49664\n"), None);
+    assert_eq!(
+        parse_port_file_content("49664\n/devtools/browser/a b"),
+        None
+    );
+}
+
+#[test]
+fn ws_loopback_framing_ping_fragmented_and_close() {
+    use crate::core::ws;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    fn read_client_frame(stream: &mut impl Read) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).unwrap();
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = hdr[1] & 0x7F;
+        let len = if len_code < 126 {
+            len_code as usize
+        } else if len_code == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).unwrap();
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).unwrap();
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask).unwrap();
+        }
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).unwrap();
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+        }
+        (opcode, payload)
+    }
+
+    fn write_server_frame(stream: &mut impl Write, fin: bool, opcode: u8, payload: &[u8]) {
+        let first = if fin { 0x80 | opcode } else { opcode };
+        stream.write_all(&[first]).unwrap();
+        let len = payload.len();
+        if len < 126 {
+            stream.write_all(&[len as u8]).unwrap();
+        } else if len <= u16::MAX as usize {
+            stream.write_all(&[126]).unwrap();
+            stream.write_all(&(len as u16).to_be_bytes()).unwrap();
+        } else {
+            stream.write_all(&[127]).unwrap();
+            stream.write_all(&(len as u64).to_be_bytes()).unwrap();
+        }
+        stream.write_all(payload).unwrap();
+        stream.flush().unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut raw = reader.into_inner();
+        raw.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Accept: dummy\r\n\r\n",
+        )
+        .unwrap();
+        raw.flush().unwrap();
+
+        let (op, data) = read_client_frame(&mut raw);
+        assert_eq!(op, 0x1);
+        assert_eq!(data, b"hello");
+
+        write_server_frame(&mut raw, true, 0x9, b"pi");
+        let (pong_op, pong_data) = read_client_frame(&mut raw);
+        assert_eq!(pong_op, 0xA);
+        assert_eq!(pong_data, b"pi");
+
+        write_server_frame(&mut raw, false, 0x1, b"foo");
+        write_server_frame(&mut raw, true, 0x0, b"bar");
+
+        let large = vec![b'x'; 70_000];
+        write_server_frame(&mut raw, true, 0x1, &large);
+
+        write_server_frame(&mut raw, true, 0x8, &[]);
+    });
+
+    let (writer, mut reader) =
+        ws::connect_loopback(port, "/devtools/browser/test", Duration::from_secs(3)).unwrap();
+    let writer = Arc::new(Mutex::new(writer));
+    writer.lock().unwrap().send_text(b"hello").unwrap();
+
+    assert_eq!(
+        reader.read_message(&writer).unwrap().as_deref(),
+        Some(b"foobar".as_slice())
+    );
+    let large_msg = reader.read_message(&writer).unwrap().unwrap();
+    assert_eq!(large_msg.len(), 70_000);
+    assert!(large_msg.iter().all(|&b| b == b'x'));
+    assert_eq!(reader.read_message(&writer).unwrap(), None);
+
+    writer.lock().unwrap().close();
+    server.join().unwrap();
+}

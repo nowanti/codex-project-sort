@@ -1,8 +1,9 @@
 use crate::core::model::BridgeStatus;
+use crate::core::ws::{self, WsWriter};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -12,12 +13,32 @@ use std::time::{Duration, Instant};
 const FAST_INTERVAL: Duration = Duration::from_millis(1600);
 const IDLE_INTERVAL: Duration = Duration::from_secs(30);
 const CMD_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONNECT_ATTEMPTS: u32 = 3;
 const CONNECT_RETRY_BASE: Duration = Duration::from_millis(1500);
 const UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(60);
 const BINDING_NAME: &str = "__codexProjectSortNotify";
 
 pub const SIDEBAR_JS: &str = include_str!("../../assets/sidebar.js");
+
+pub fn parse_port_file_content(raw: &str) -> Option<(u16, String)> {
+    let mut lines = raw.lines();
+    let port_str = lines.next()?.trim();
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let ws_path = lines.next()?.trim();
+    if !ws_path.starts_with("/devtools/browser/") || ws_path.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((port, ws_path.to_string()))
+}
+
+pub fn read_port_file(path: &Path) -> Option<(u16, String)> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_port_file_content(&raw)
+}
 
 pub(crate) type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -56,7 +77,7 @@ impl ConnectRetryState {
 
 pub struct CdpClient {
     seq: AtomicU64,
-    writer: Arc<Mutex<File>>,
+    writer: Arc<Mutex<WsWriter>>,
     pending: Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>,
     detached: Arc<Mutex<Vec<String>>>,
     invalidated: Arc<Mutex<Vec<String>>>,
@@ -65,17 +86,25 @@ pub struct CdpClient {
 }
 
 impl CdpClient {
-    pub fn new(write_pipe: File, read_pipe: File) -> Self {
-        Self::with_wake(write_pipe, read_pipe, None)
+    pub fn connect_simple(port: u16, ws_path: &str) -> Result<Self, String> {
+        Self::connect(port, ws_path, None)
     }
 
-    pub fn with_wake(write_pipe: File, read_pipe: File, on_wake: Option<WakeCallback>) -> Self {
+    pub fn connect(
+        port: u16,
+        ws_path: &str,
+        on_wake: Option<WakeCallback>,
+    ) -> Result<Self, String> {
+        let (ws_writer, mut ws_reader) = ws::connect_loopback(port, ws_path, CONNECT_TIMEOUT)
+            .map_err(|e| format!("connect cdp websocket: {e}"))?;
+        let writer = Arc::new(Mutex::new(ws_writer));
         let pending: Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let detached: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let invalidated: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicBool::new(false));
 
+        let w_clone = Arc::clone(&writer);
         let p_clone = Arc::clone(&pending);
         let d_clone = Arc::clone(&detached);
         let i_clone = Arc::clone(&invalidated);
@@ -84,101 +113,90 @@ impl CdpClient {
         let reader_thread = thread::Builder::new()
             .name("cdp-reader".to_string())
             .spawn(move || {
-                let mut reader = BufReader::new(read_pipe);
-                let mut frame = Vec::new();
                 loop {
-                    frame.clear();
-                    match reader.read_until(0u8, &mut frame) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if frame.last() == Some(&0) {
-                                frame.pop();
+                    let frame = match ws_reader.read_message(&w_clone) {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) | Err(_) => break,
+                    };
+                    if frame.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_slice::<Value>(&frame) else {
+                        continue;
+                    };
+                    if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                        let tx = p_clone.lock().ok().and_then(|mut map| map.remove(&id));
+                        if let Some(tx) = tx {
+                            if let Some(err) = msg.get("error") {
+                                let m = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("cdp error")
+                                    .to_string();
+                                let _ = tx.send(Err(m));
+                            } else {
+                                let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                                let _ = tx.send(Ok(res));
                             }
-                            if frame.is_empty() {
-                                continue;
-                            }
-                            let Ok(msg) = serde_json::from_slice::<Value>(&frame) else {
-                                continue;
-                            };
-                            if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                                let tx = p_clone.lock().ok().and_then(|mut map| map.remove(&id));
-                                if let Some(tx) = tx {
-                                    if let Some(err) = msg.get("error") {
-                                        let m = err
-                                            .get("message")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("cdp error")
-                                            .to_string();
-                                        let _ = tx.send(Err(m));
-                                    } else {
-                                        let res = msg.get("result").cloned().unwrap_or(Value::Null);
-                                        let _ = tx.send(Ok(res));
-                                    }
+                        }
+                    } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                        let mut should_wake = false;
+                        match method {
+                            "Target.detachedFromTarget" => {
+                                if let Some(sid) = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("sessionId"))
+                                    .and_then(Value::as_str)
+                                    && let Ok(mut list) = d_clone.lock()
+                                {
+                                    list.push(sid.to_string());
+                                    should_wake = true;
                                 }
-                            } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                                let mut should_wake = false;
-                                match method {
-                                    "Target.detachedFromTarget" => {
-                                        if let Some(sid) = msg
-                                            .get("params")
-                                            .and_then(|p| p.get("sessionId"))
-                                            .and_then(Value::as_str)
-                                            && let Ok(mut list) = d_clone.lock()
-                                        {
-                                            list.push(sid.to_string());
-                                            should_wake = true;
-                                        }
-                                    }
-                                    "Target.targetCreated" | "Target.targetInfoChanged" => {
-                                        if let Some(info) =
-                                            msg.get("params").and_then(|p| p.get("targetInfo"))
-                                        {
-                                            let kind = info
-                                                .get("type")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("");
-                                            let url = info
-                                                .get("url")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("");
-                                            if kind == "page" && url.starts_with("app://-/") {
-                                                should_wake = true;
-                                            }
-                                        }
-                                    }
-                                    "Target.targetDestroyed" => {
+                            }
+                            "Target.targetCreated" | "Target.targetInfoChanged" => {
+                                if let Some(info) =
+                                    msg.get("params").and_then(|p| p.get("targetInfo"))
+                                {
+                                    let kind = info
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let url = info
+                                        .get("url")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if kind == "page" && url.starts_with("app://-/") {
                                         should_wake = true;
                                     }
-                                    "Runtime.executionContextDestroyed"
-                                    | "Runtime.executionContextsCleared" => {
-                                        if let Some(sid) =
-                                            msg.get("sessionId").and_then(Value::as_str)
-                                            && let Ok(mut list) = i_clone.lock()
-                                        {
-                                            list.push(sid.to_string());
-                                            should_wake = true;
-                                        }
-                                    }
-                                    "Runtime.bindingCalled" => {
-                                        let name = msg
-                                            .get("params")
-                                            .and_then(|p| p.get("name"))
-                                            .and_then(Value::as_str);
-                                        if name == Some(BINDING_NAME)
-                                            && msg
-                                                .get("sessionId")
-                                                .and_then(Value::as_str)
-                                                .is_some()
-                                        {
-                                            should_wake = true;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                if should_wake && let Some(wake) = &on_wake {
-                                    wake();
                                 }
                             }
+                            "Target.targetDestroyed" => {
+                                should_wake = true;
+                            }
+                            "Runtime.executionContextDestroyed"
+                            | "Runtime.executionContextsCleared" => {
+                                if let Some(sid) = msg.get("sessionId").and_then(Value::as_str)
+                                    && let Ok(mut list) = i_clone.lock()
+                                {
+                                    list.push(sid.to_string());
+                                    should_wake = true;
+                                }
+                            }
+                            "Runtime.bindingCalled" => {
+                                let name = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("name"))
+                                    .and_then(Value::as_str);
+                                if name == Some(BINDING_NAME)
+                                    && msg.get("sessionId").and_then(Value::as_str).is_some()
+                                {
+                                    should_wake = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if should_wake && let Some(wake) = &on_wake {
+                            wake();
                         }
                     }
                 }
@@ -194,15 +212,15 @@ impl CdpClient {
             })
             .ok();
 
-        Self {
+        Ok(Self {
             seq: AtomicU64::new(0),
-            writer: Arc::new(Mutex::new(write_pipe)),
+            writer,
             pending,
             detached,
             invalidated,
             closed,
             reader_thread,
-        }
+        })
     }
 
     pub fn is_closed(&self) -> bool {
@@ -251,18 +269,13 @@ impl CdpClient {
         if let Some(sid) = session_id {
             payload["sessionId"] = Value::String(sid.to_string());
         }
-        let mut bytes = serde_json::to_vec(&payload).map_err(|e| format!("encode cdp: {e}"))?;
-        bytes.push(0u8);
+        let bytes = serde_json::to_vec(&payload).map_err(|e| format!("encode cdp: {e}"))?;
 
         let write_res = self
             .writer
             .lock()
             .map_err(|_| "writer lock poisoned".to_string())
-            .and_then(|mut w| {
-                w.write_all(&bytes)
-                    .and_then(|_| w.flush())
-                    .map_err(|e| format!("write cdp: {e}"))
-            });
+            .and_then(|mut w| w.send_text(&bytes).map_err(|e| format!("write cdp: {e}")));
         if let Err(err) = write_res {
             if let Ok(mut map) = self.pending.lock() {
                 map.remove(&id);
@@ -431,7 +444,12 @@ impl CdpClient {
 
     pub fn shutdown(mut self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = self.reader_thread.take();
+        if let Ok(mut w) = self.writer.lock() {
+            w.close();
+        }
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -663,7 +681,12 @@ pub struct BridgeController {
 }
 
 impl BridgeController {
-    pub fn start<F, C>(write_pipe: File, read_pipe: File, on_status: F, on_closed: C) -> Self
+    pub fn start<F, C>(
+        port: u16,
+        ws_path: String,
+        on_status: F,
+        on_closed: C,
+    ) -> Result<Self, String>
     where
         F: Fn(BridgeStatus, usize) + Send + 'static,
         C: FnOnce() + Send + 'static,
@@ -673,14 +696,11 @@ impl BridgeController {
         let wake_cb: WakeCallback = Arc::new(move || {
             let _ = wake_tx.send(BridgeCmd::Wake);
         });
+        let client = CdpClient::connect(port, &ws_path, Some(wake_cb))?;
         let join = thread::Builder::new()
             .name("bridge-controller".to_string())
             .spawn(move || {
-                let mut bridge = ProjectBridge::new(CdpClient::with_wake(
-                    write_pipe,
-                    read_pipe,
-                    Some(wake_cb),
-                ));
+                let mut bridge = ProjectBridge::new(client);
                 let mut ready = false;
                 let mut ids: Option<Vec<String>> = None;
                 let mut missing: usize = 0;
@@ -758,7 +778,7 @@ impl BridgeController {
                 }
             })
             .ok();
-        Self { tx, join }
+        Ok(Self { tx, join })
     }
 
     pub fn mark_ready(&self) {

@@ -14,7 +14,7 @@
   - 🔵 已回复、未读
   - ⚪ 空闲
   点击任意会话可直接通过 `codex://threads/<id>[?hostId=...]` 跳转到 ChatGPT 桌面端对应会话。
-- **退出不打断工作**：退出 `Codex 项目排序` 时自动交接无头管道保活进程，保持 ChatGPT 桌面端继续运行；当你关闭 ChatGPT 后，保活进程会自动退出。
+- **退出不打断工作 & 无感重连**：通过系统 LaunchServices 以本机随机调试端口启动 ChatGPT，ChatGPT 保持独立进程身份（本工具更新或重编译不会导致 ChatGPT 权限重置）。退出 `Codex 项目排序` 时仅断开调试连接，ChatGPT 正常继续运行；重新打开本工具会自动附着回当前会话。
 - **开机自启**：可在菜单中直接开关登录项（管理 `~/Library/LaunchAgents/me.nowanti.codex-project-sort.plist`）。
 - **低开销只读监测**：通过文件签名跳过无变化的轮询；远程主机复用单条持久 SSH 连接并带指数退避重连（5s → 300s）。
 - **更新重启倒计时**：检测到 ChatGPT 桌面端有待生效更新时，仅在无活跃会话时弹出 10 秒倒计时提示，支持推迟。
@@ -24,7 +24,7 @@
 - **纯 Rust 核心 + 薄 macOS AppKit 壳**：零 Python、零 Node 依赖，编译为单一原生二进制（内置 SQLite）。
 - **跨平台核心分层**：
   - `src/core/`：配置、事件采集（WAL 安全只读）、远程 SSH 查询、排序与会话状态、CDP 桥接、倒计时与日志（无 UI 依赖，便于后续扩展 Windows）。
-  - `src/platform/macos/`：AppKit 菜单栏界面、FD 3/4 调试管道与保活交接、Sparkle 更新检测、登录项管理、会话跳转 URL 与桌面自测。
+  - `src/platform/macos/`：AppKit 菜单栏界面、LaunchServices 启动器、Sparkle 更新检测、登录项管理、会话跳转 URL 与桌面自测。
 - 远程主机通过 `/usr/bin/sqlite3 -json` 查询，无需在远端安装 Python 或额外脚本。
 
 ## 环境要求
@@ -52,8 +52,7 @@ open -a "$HOME/Applications/Codex 项目排序.app"
 
 - `--once --since <epoch>`：输出单次项目排序与近期会话快照
 - `--busy <since>`：检查本机与远程是否存在进行中的会话
-- `--self-test-desktop`：验证环境变量继承、三轮排序恢复及退出保活机制
-- `--hold-pipe <pid>`：内部使用的无头管道保活进程
+- `--self-test-desktop`：验证 LaunchServices 独立进程归属、环境变量传递、三轮排序恢复及断开后自动重连
 
 ## 致谢
 

@@ -22,12 +22,6 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
 
-    #[cfg(target_os = "macos")]
-    if args.iter().any(|a| a == "--hold-pipe") {
-        platform::macos::pipe_process::run_pipe_keeper();
-        return;
-    }
-
     if args.iter().any(|a| a == "--busy") {
         let since = args
             .last()

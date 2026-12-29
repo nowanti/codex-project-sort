@@ -1,4 +1,4 @@
-use crate::core::bridge::BridgeController;
+use crate::core::bridge::{BridgeController, read_port_file};
 use crate::core::countdown::{
     CountdownAction, DesktopPhase, DesktopSession, RestartCountdown, RestartRequest, UpdatePlan,
     permits_restart,
@@ -10,12 +10,14 @@ use crate::core::model::{
     WatcherSnapshot, default_codex_home,
 };
 use crate::core::watcher::WatcherHandle;
+use crate::platform::macos::launcher::{
+    default_port_file, launch_chatgpt, process_has_debug_port,
+};
 use crate::platform::macos::lifecycle::{
     PlanDecision, SingleInstanceLock, SparkleState, desktop_phase, is_codex_singleton_lock_held,
     plan_decide, process_start, screen_available,
 };
 use crate::platform::macos::login_item;
-use crate::platform::macos::pipe_process::{spawn_chatgpt, spawn_pipe_keeper};
 use crate::platform::macos::session_url::{build_session_url, open_url_in_chatgpt};
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -39,10 +41,10 @@ use objc2_foundation::{
 };
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -193,13 +195,10 @@ fn current_session() -> Option<DesktopSession> {
 
 struct BridgeState {
     controller: BridgeController,
-    child: std::process::Child,
     pid: i32,
     ready: bool,
     last_status: Option<(BridgeStatus, usize)>,
     alive: Arc<AtomicBool>,
-    keep_write: Option<File>,
-    keep_read: Option<File>,
 }
 
 struct NoticePanel {
@@ -228,6 +227,8 @@ struct AppState {
     bridge: Option<BridgeState>,
     pending_open_url: Option<String>,
     observed_pid: Option<i32>,
+    attaching: bool,
+    bare_pid: Option<i32>,
 
     cached_install: Option<SparkleState>,
     last_install_check: Option<Instant>,
@@ -415,15 +416,9 @@ define_class!(
             if let Some(w) = watcher {
                 w.stop();
             }
-            if let Some(mut b) = bridge {
+            if let Some(b) = bridge {
                 b.alive.store(false, Ordering::SeqCst);
                 b.controller.stop();
-                if process_start(b.pid).is_some()
-                    && let (Some(kw), Some(kr)) = (b.keep_write.take(), b.keep_read.take())
-                    && let Err(err) = spawn_pipe_keeper(b.pid, kw, kr)
-                {
-                    log_line(&format!("spawn pipe keeper failed: {err}"));
-                }
             }
         }
     }
@@ -453,7 +448,7 @@ define_class!(
             }
             self.refresh_install_async();
             let mut st = self.ivars().state.borrow_mut();
-            if st.pending || st.quitting {
+            if st.pending || st.attaching || st.quitting {
                 return;
             }
             st.offered = None;
@@ -881,15 +876,24 @@ impl ProjectMenuDelegate {
     }
 
     fn sync_changed(&self) {
-        let mut st = self.ivars().state.borrow_mut();
-        if st.quitting || st.pending {
-            return;
+        let should_try_attach = {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.quitting || st.pending {
+                return;
+            }
+            let since = current_session().map(|s| s.since).unwrap_or(0);
+            if let Some(w) = &st.watcher {
+                w.update_since(since);
+            }
+            if find_chatgpt_app().is_none() {
+                st.bare_pid = None;
+            }
+            st.reflect_desktop();
+            st.bridge.is_none() && !st.attaching
+        };
+        if should_try_attach {
+            self.try_attach_existing();
         }
-        let since = current_session().map(|s| s.since).unwrap_or(0);
-        if let Some(w) = &st.watcher {
-            w.update_since(since);
-        }
-        st.reflect_desktop();
     }
 
     fn ensure_notice_panel(&self) {
@@ -1009,7 +1013,7 @@ impl ProjectMenuDelegate {
     fn check_idle(&self) {
         let (target, busy_state, panel_visible_opt, should_read_install) = {
             let mut st = self.ivars().state.borrow_mut();
-            if st.quitting || st.pending || st.bridge.is_some() {
+            if st.quitting || st.pending || st.attaching || st.bridge.is_some() {
                 return;
             }
             let Some(target) = current_session() else {
@@ -1064,7 +1068,7 @@ impl ProjectMenuDelegate {
                             st.cached_install = Some(ins);
                             st.last_install_check = Some(Instant::now());
                         }
-                        if st.pending || st.quitting || st.bridge.is_some() {
+                        if st.pending || st.attaching || st.quitting || st.bridge.is_some() {
                             return;
                         }
                         let still_visible = screen_available()
@@ -1104,7 +1108,7 @@ impl ProjectMenuDelegate {
     fn handle_start(&self) {
         let maybe_target = {
             let mut st = self.ivars().state.borrow_mut();
-            if st.quitting || st.pending {
+            if st.quitting || st.pending || st.attaching {
                 return;
             }
             let target = current_session();
@@ -1347,84 +1351,213 @@ impl ProjectMenuDelegate {
         });
     }
 
+    fn attach_connected_bridge(&self, pid: i32, port: u16, ws_path: String) -> bool {
+        let alive = Arc::new(AtomicBool::new(true));
+        let controller = match BridgeController::start(
+            port,
+            ws_path,
+            move |status, missing| {
+                run_on_main(move || {
+                    with_delegate(|d| {
+                        let mut st = d.ivars().state.borrow_mut();
+                        if let Some(b) = st.bridge.as_mut() {
+                            if b.pid != pid {
+                                return;
+                            }
+                            b.last_status = Some((status, missing));
+                        } else {
+                            return;
+                        }
+                        if !st.pending && !st.watcher_error {
+                            st.render_bridge_status(status, missing);
+                        }
+                    });
+                });
+            },
+            move || {
+                run_on_main(move || {
+                    with_delegate(|d| d.reap_dead_bridge(Some(pid)));
+                });
+            },
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                log_line(&format!("attach cdp bridge failed (pid={pid}, port={port}): {err}"));
+                return false;
+            }
+        };
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            st.bare_pid = None;
+            st.observed_pid = Some(pid);
+            st.bridge = Some(BridgeState {
+                controller,
+                pid,
+                ready: false,
+                last_status: None,
+                alive: Arc::clone(&alive),
+            });
+            st.update_status("等待侧栏加载项目");
+        }
+        if let Some(since) = process_start(pid)
+            && let Some(w) = &self.ivars().state.borrow().watcher
+        {
+            w.update_since(since);
+        }
+        self.watch_bridge_exit(pid, alive);
+        self.wait_for_sidebar(pid);
+        true
+    }
+
+    fn try_attach_existing(&self) {
+        let pid = {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.quitting || st.pending || st.attaching || st.bridge.is_some() {
+                return;
+            }
+            let Some(app) = find_chatgpt_app() else {
+                st.bare_pid = None;
+                return;
+            };
+            let pid = app.processIdentifier();
+            if st.bare_pid == Some(pid) {
+                return;
+            }
+            st.attaching = true;
+            pid
+        };
+        thread::spawn(move || {
+            if !process_has_debug_port(pid) {
+                run_on_main(move || {
+                    with_delegate(|d| {
+                        let mut st = d.ivars().state.borrow_mut();
+                        st.attaching = false;
+                        if find_chatgpt_app().map(|a| a.processIdentifier()) == Some(pid) {
+                            st.bare_pid = Some(pid);
+                        }
+                        st.reflect_desktop();
+                    });
+                });
+                return;
+            }
+            let mut found = None;
+            for _ in 0..10 {
+                if let Some((port, ws_path)) = default_port_file().and_then(|p| read_port_file(&p))
+                {
+                    found = Some((port, ws_path));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(300));
+            }
+            run_on_main(move || {
+                with_delegate(|d| {
+                    let proceed = {
+                        let mut st = d.ivars().state.borrow_mut();
+                        st.attaching = false;
+                        !st.quitting
+                            && !st.pending
+                            && st.bridge.is_none()
+                            && find_chatgpt_app().map(|a| a.processIdentifier()) == Some(pid)
+                    };
+                    if !proceed {
+                        return;
+                    }
+                    let attached = match found {
+                        Some((port, ws_path)) => d.attach_connected_bridge(pid, port, ws_path),
+                        None => false,
+                    };
+                    if !attached {
+                        let mut st = d.ivars().state.borrow_mut();
+                        st.bare_pid = Some(pid);
+                        st.reflect_desktop();
+                    }
+                });
+            });
+        });
+    }
+
     fn launch_bridge(&self) {
         {
             let mut st = self.ivars().state.borrow_mut();
-            st.pending = false;
             if st.quitting || st.bridge.is_some() || find_chatgpt_app().is_some() {
+                st.pending = false;
                 st.reflect_desktop();
                 return;
             }
+            st.pending = true;
+            st.bare_pid = None;
             if let Some(c) = &st.connect_row {
                 c.setHidden(true);
             }
+            st.update_status("正在启动 ChatGPT…");
         }
-        match spawn_chatgpt(None) {
-            Ok(proc) => {
-                let pid = proc.pid;
-                let keep_write = proc.write_pipe.try_clone().ok();
-                let keep_read = proc.read_pipe.try_clone().ok();
-                if keep_write.is_none() || keep_read.is_none() {
-                    log_line("warning: failed to clone debugging pipe for exit keepalive");
-                }
-                let alive = Arc::new(AtomicBool::new(true));
-                let controller = BridgeController::start(
-                    proc.write_pipe,
-                    proc.read_pipe,
-                    move |status, missing| {
-                        run_on_main(move || {
-                            with_delegate(|d| {
-                                let mut st = d.ivars().state.borrow_mut();
-                                if let Some(b) = st.bridge.as_mut() {
-                                    if b.pid != pid {
-                                        return;
-                                    }
-                                    b.last_status = Some((status, missing));
-                                } else {
-                                    return;
-                                }
-                                if !st.pending && !st.watcher_error {
-                                    st.render_bridge_status(status, missing);
-                                }
-                            });
-                        });
-                    },
-                    move || {
-                        run_on_main(move || {
-                            with_delegate(|d| d.reap_dead_bridge(Some(pid)));
-                        });
-                    },
-                );
-                {
-                    let mut st = self.ivars().state.borrow_mut();
-                    st.observed_pid = Some(pid);
-                    st.bridge = Some(BridgeState {
-                        controller,
-                        child: proc.child,
-                        pid,
-                        ready: false,
-                        last_status: None,
-                        alive: Arc::clone(&alive),
-                        keep_write,
-                        keep_read,
-                    });
-                    st.update_status("等待 ChatGPT 启动完成…");
-                }
-                if let Some(since) = process_start(pid)
-                    && let Some(w) = &self.ivars().state.borrow().watcher
-                {
-                    w.update_since(since);
-                }
-                self.watch_bridge_exit(pid, alive);
-                self.wait_for_sidebar(pid);
+        thread::spawn(|| {
+            if let Some(pf) = default_port_file() {
+                let _ = fs::remove_file(&pf);
             }
-            Err(err) => {
+            if let Err(err) = launch_chatgpt(None) {
                 log_line(&format!("launch chatgpt failed: {err}"));
-                let mut st = self.ivars().state.borrow_mut();
-                st.pending_open_url = None;
-                st.fail("启动失败");
+                run_on_main(|| {
+                    with_delegate(|d| {
+                        let mut st = d.ivars().state.borrow_mut();
+                        st.pending_open_url = None;
+                        st.fail("启动失败");
+                    });
+                });
+                return;
             }
-        }
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if let Some((port, ws_path)) = default_port_file().and_then(|p| read_port_file(&p))
+                {
+                    let (tx, rx) = mpsc::sync_channel::<i8>(1);
+                    run_on_main(move || {
+                        with_delegate(|d| {
+                            let (quitting, has_bridge, pid_opt) = {
+                                let st = d.ivars().state.borrow();
+                                (
+                                    st.quitting,
+                                    st.bridge.is_some(),
+                                    find_chatgpt_app().map(|a| a.processIdentifier()),
+                                )
+                            };
+                            if quitting || has_bridge {
+                                let _ = tx.send(1);
+                                return;
+                            }
+                            let Some(pid) = pid_opt else {
+                                let _ = tx.send(0);
+                                return;
+                            };
+                            if d.attach_connected_bridge(pid, port, ws_path) {
+                                d.ivars().state.borrow_mut().pending = false;
+                                let _ = tx.send(1);
+                            } else {
+                                let _ = tx.send(0);
+                            }
+                        });
+                    });
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(1) => return,
+                        Ok(_) | Err(_) => {}
+                    }
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+
+            run_on_main(|| {
+                with_delegate(|d| {
+                    let mut st = d.ivars().state.borrow_mut();
+                    if !st.quitting && st.bridge.is_none() {
+                        st.pending_open_url = None;
+                        st.fail("连接侧栏超时");
+                    } else {
+                        st.pending = false;
+                    }
+                });
+            });
+        });
     }
 
     fn reap_dead_bridge(&self, expected_pid: Option<i32>) {
@@ -1440,14 +1573,9 @@ impl ProjectMenuDelegate {
                 None
             }
         };
-        if let Some(mut b) = old {
+        if let Some(b) = old {
             b.alive.store(false, Ordering::SeqCst);
             b.controller.stop();
-            if process_start(b.pid).is_none() {
-                let _ = b.child.wait();
-            } else {
-                let _ = b.child.try_wait();
-            }
             let mut st = self.ivars().state.borrow_mut();
             if !st.pending && !st.quitting {
                 st.observed_pid = None;
@@ -1639,6 +1767,8 @@ pub fn run_app() {
         bridge: None,
         pending_open_url: None,
         observed_pid: None,
+        attaching: false,
+        bare_pid: None,
         cached_install: None,
         last_install_check: None,
         refreshing_install: false,
