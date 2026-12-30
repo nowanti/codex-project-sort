@@ -663,8 +663,17 @@ impl ProjectBridge {
                     }
                 }
                 Ok(None) => {}
-                Err(_) => {
-                    self.views.remove(&target_id);
+                Err(err) => {
+                    if self.views.remove(&target_id).is_some() {
+                        crate::core::log::log_line(&format!(
+                            "bridge view error (target={target_id}): {err}"
+                        ));
+                    }
+                    let _ = self.client.send(
+                        "Runtime.releaseObjectGroup",
+                        json!({ "objectGroup": "project-order-view" }),
+                        Some(&sid),
+                    );
                     self.client.detach(&sid);
                 }
             }
@@ -680,6 +689,11 @@ impl ProjectBridge {
             if let Some(oid) = v.object_id {
                 let _ = self.client.invoke_view(&v.sid, &oid, "dispose", None);
             }
+            let _ = self.client.send(
+                "Runtime.releaseObjectGroup",
+                json!({ "objectGroup": "project-order-view" }),
+                Some(&v.sid),
+            );
             self.client.detach(&v.sid);
         }
     }

@@ -1,4 +1,12 @@
 function() {
+  const slot = '__codexProjectSortActive';
+  const prev = globalThis[slot];
+  if (prev && typeof prev.dispose === 'function') {
+    try {
+      prev.dispose();
+    } catch {}
+  }
+
   const key = 'unified-sidebar-' + 'project-order-v1';
   const prefKey = 'flat-project-sidebar-preferences-v1';
   const sortKey = 'codex-sidebar-sort-mode-v1';
@@ -16,7 +24,11 @@ function() {
   let applied;
   let ids = [];
   let stopped = false;
+  let timer = null;
+  let recentWrites = [];
   const prefix = 'codex:project:';
+  const WINDOW_MS = 2000;
+  const MAX_REACTIVE_WRITES = 6;
 
   const same = (a, b) =>
     a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((k, i) => k === b[i]));
@@ -32,7 +44,7 @@ function() {
     } catch {}
   };
 
-  const refresh = () => {
+  const refresh = (fromApply = false) => {
     if (stopped) return;
     const current = order.get();
     const curManual = manual();
@@ -53,13 +65,29 @@ function() {
       next = base.map((item) => (allowed.has(item) ? sorted[i++] : item));
     }
     if (!same(current, next)) {
+      if (!fromApply) {
+        const now = Date.now();
+        recentWrites = recentWrites.filter((t) => now - t < WINDOW_MS);
+        if (recentWrites.length >= MAX_REACTIVE_WRITES) {
+          return;
+        }
+        recentWrites.push(now);
+      }
       applied = next;
       order.set(next);
     }
     if (manualChanged || externalOrderChange) notify();
   };
 
-  const unsub = Array.from(signals.values(), (s) => s.subscribe(() => queueMicrotask(refresh)));
+  const scheduleRefresh = () => {
+    if (stopped || timer !== null) return;
+    timer = setTimeout(() => {
+      timer = null;
+      refresh(false);
+    }, 0);
+  };
+
+  const unsub = Array.from(signals.values(), (s) => s.subscribe(scheduleRefresh));
 
   function status() {
     const rows = Array.from(document.querySelectorAll('[data-app-action-sidebar-project-id]'));
@@ -87,18 +115,35 @@ function() {
     };
   }
 
-  return {
+  const api = {
     apply(list) {
+      if (stopped) return status();
       ids = list;
-      refresh();
+      recentWrites = [];
+      refresh(true);
       return status();
     },
     status,
     dispose() {
+      if (stopped) return true;
       stopped = true;
-      for (const stop of unsub) stop();
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      for (const stop of unsub) {
+        try {
+          stop();
+        } catch {}
+      }
+      if (globalThis[slot] === api) {
+        delete globalThis[slot];
+      }
       if (applied !== undefined && same(order.get(), applied)) order.set(base);
       return same(order.get(), base);
     },
   };
+
+  globalThis[slot] = api;
+  return api;
 }

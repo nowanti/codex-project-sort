@@ -220,7 +220,68 @@ pub fn run_desktop_self_test() -> Result<(), String> {
         println!("display order matched {label} {}", ids.len());
     }
 
-    // Verify dispose restores original order before disconnecting WebSocket.
+    // Double-mount regression check: mount a second sidebar.js instance while
+    // the first is still alive and holding response_ids, apply prompt_ids on
+    // the second, verify JS main thread stays responsive (no microtask freeze),
+    // verify DOM matches prompt_ids, then dispose the second instance and check
+    // that the original order is restored.
+    let second_oid = bridge
+        .client()
+        .connect_view(&sid)
+        .map_err(|e| format!("second connect_view: {e}"))?
+        .ok_or_else(|| "second connect_view returned None".to_string())?;
+    bridge
+        .client()
+        .invoke_view(&sid, &second_oid, "apply", Some(json!(prompt_ids)))
+        .map_err(|e| format!("second apply: {e}"))?;
+    thread::sleep(Duration::from_millis(300));
+    let alive_check = bridge
+        .client()
+        .evaluate(&sid, "1 + 1")
+        .map_err(|e| format!("responsiveness check after double-mount: {e}"))?;
+    if alive_check.as_i64() != Some(2) {
+        bridge.close();
+        cleanup();
+        return Err(format!(
+            "renderer failed responsiveness check after double-mount: {alive_check:?}"
+        ));
+    }
+    let second_dom: Vec<String> = bridge
+        .client()
+        .evaluate(
+            &sid,
+            r#"Array.from(document.querySelectorAll('[data-na-test]'), n => n.dataset.appActionSidebarProjectId)"#,
+        )
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    if second_dom != prompt_ids {
+        bridge.close();
+        cleanup();
+        return Err("DOM mismatch after double-mount apply".to_string());
+    }
+    let _ = bridge
+        .client()
+        .invoke_view(&sid, &second_oid, "dispose", None);
+    let restored_after_double: Vec<String> = bridge
+        .client()
+        .evaluate(
+            &sid,
+            r#"Array.from(document.querySelectorAll('[data-na-test]'), n => n.dataset.appActionSidebarProjectId)"#,
+        )
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    if restored_after_double != saved {
+        bridge.close();
+        cleanup();
+        return Err(format!(
+            "expected restored order {saved:?} after double-mount dispose, got {restored_after_double:?}"
+        ));
+    }
+    println!("double-mount verified: old instance disposed, renderer responsive, order restored");
+
+    // Verify dispose_views is safe/idempotent after double-mount and restores/keeps original order.
     bridge.dispose_views();
     let check_sid = bridge.client().attach(&target_id)?;
     let restored: Vec<String> = bridge

@@ -845,3 +845,20 @@ fn self_update_scutil_proxy_parsing() {
 
     assert_eq!(parse_scutil_proxy("<dictionary> {\n  HTTPEnable : 0\n}"), None);
 }
+
+#[test]
+fn sidebar_js_has_singleton_guard_and_no_microtask_loop() {
+    let js = crate::core::bridge::SIDEBAR_JS;
+    assert!(
+        js.contains("__codexProjectSortActive"),
+        "assets/sidebar.js must maintain a page-level singleton (__codexProjectSortActive) and dispose any previous instance before subscribing, otherwise orphaned instances ping-pong on unified-sidebar-project-order-v1"
+    );
+    assert!(
+        js.contains("setTimeout"),
+        "assets/sidebar.js must coalesce reactive refreshes via setTimeout macrotask so Chromium's event loop cannot be starved"
+    );
+    assert!(
+        !js.contains("queueMicrotask"),
+        "assets/sidebar.js must NOT use queueMicrotask inside signal subscriptions; duplicate or competing writers spin V8's microtask queue at 100% CPU and freeze ChatGPT"
+    );
+}
