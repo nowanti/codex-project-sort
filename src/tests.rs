@@ -690,3 +690,49 @@ fn cdp_abort_unblocks_pending_send_immediately() {
     let _ = done_tx.send(());
     server.join().unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ui_has_no_scrutinee_refcell_borrows() {
+    let source = include_str!("platform/macos/ui.rs");
+    for (lineno, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let is_scrutinee = trimmed.starts_with("if let ")
+            || trimmed.starts_with("while let ")
+            || trimmed.starts_with("&& let ")
+            || trimmed.starts_with("match ")
+            || trimmed.contains(" if let ")
+            || trimmed.contains(" match ");
+        let has_borrow = trimmed.contains(".borrow(") || trimmed.contains(".borrow_mut(");
+        assert!(
+            !(is_scrutinee && has_borrow),
+            "src/platform/macos/ui.rs:{}: RefCell borrow inside scrutinee stays alive across the body and panics on synchronous AppKit delegate callbacks; extract the value into a `let` binding before the branch:\n  {}",
+            lineno + 1,
+            trimmed,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_cancel_tracking_pattern_allows_reentrant_borrow_mut() {
+    use std::cell::RefCell;
+
+    struct FakeState {
+        menu: Option<u8>,
+        menu_open: bool,
+    }
+    let state = RefCell::new(FakeState {
+        menu: Some(1),
+        menu_open: true,
+    });
+    let menu = state.borrow().menu;
+    if let Some(_menu) = menu {
+        // Simulates NSMenuDelegate::menuDidClose: firing synchronously.
+        state.borrow_mut().menu_open = false;
+    }
+    assert!(!state.borrow().menu_open);
+}

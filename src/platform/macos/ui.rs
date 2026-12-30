@@ -471,11 +471,10 @@ thread_local! {
 }
 
 fn with_delegate(f: impl FnOnce(&ProjectMenuDelegate)) {
-    GLOBAL_DELEGATE.with(|cell| {
-        if let Some(delegate) = cell.borrow().as_ref() {
-            f(delegate);
-        }
-    });
+    let delegate = GLOBAL_DELEGATE.with(|cell| cell.borrow().clone());
+    if let Some(delegate) = delegate {
+        f(&delegate);
+    }
 }
 
 fn load_menubar_icon() -> Option<Retained<NSImage>> {
@@ -604,7 +603,8 @@ define_class!(
         #[unsafe(method(startClicked:))]
         fn start_clicked(&self, _sender: Option<&AnyObject>) {
             let force_immediate = option_key_held();
-            if let Some(menu) = self.ivars().state.borrow().menu.clone() {
+            let menu = self.ivars().state.borrow().menu.clone();
+            if let Some(menu) = menu {
                 menu.cancelTrackingWithoutAnimation();
             }
             self.handle_start(force_immediate);
@@ -705,8 +705,11 @@ define_class!(
 
         #[unsafe(method(didWake:))]
         fn did_wake(&self, _note: &NSNotification) {
-            if let Some(w) = &self.ivars().state.borrow().watcher {
-                w.wake();
+            {
+                let st = self.ivars().state.borrow();
+                if let Some(w) = &st.watcher {
+                    w.wake();
+                }
             }
             self.refresh_install_async();
         }
@@ -1143,13 +1146,17 @@ impl ProjectMenuDelegate {
 
     fn show_notice(&self, seconds: u8) {
         self.ensure_notice_panel();
-        if let Some(notice) = &self.ivars().state.borrow().notice {
-            notice
-                .heading
-                .setStringValue(&NSString::from_str(&format!("将在 {seconds} 秒后重启 ChatGPT")));
-            if !notice.panel.isVisible() {
-                notice.panel.center();
-                notice.panel.orderFrontRegardless();
+        let notice = {
+            let st = self.ivars().state.borrow();
+            st.notice
+                .as_ref()
+                .map(|n| (n.panel.clone(), n.heading.clone()))
+        };
+        if let Some((panel, heading)) = notice {
+            heading.setStringValue(&NSString::from_str(&format!("将在 {seconds} 秒后重启 ChatGPT")));
+            if !panel.isVisible() {
+                panel.center();
+                panel.orderFrontRegardless();
             }
         }
     }
@@ -1410,6 +1417,8 @@ impl ProjectMenuDelegate {
                     let ok_btn = alert.addButtonWithTitle(&NSString::from_str(ok_title));
                     cancel_btn.setKeyEquivalent(&NSString::from_str("\r"));
                     ok_btn.setKeyEquivalent(&NSString::from_str(""));
+                    alert.window().setLevel(objc2_app_kit::NSFloatingWindowLevel);
+                    NSApplication::sharedApplication(mtm).activate();
                     let confirmed = alert.runModal() == NSAlertSecondButtonReturn;
                     if !confirmed {
                         let mut st = d.ivars().state.borrow_mut();
@@ -1435,7 +1444,7 @@ impl ProjectMenuDelegate {
     }
 
     fn update_restart_desktop(&self, pid: i32, since: Option<i64>, plan: UpdatePlan) {
-        let terminated_or_gone = {
+        let running = {
             let mut st = self.ivars().state.borrow_mut();
             Self::abort_active_bridge(&mut st);
             st.attaching = false;
@@ -1457,24 +1466,23 @@ impl ProjectMenuDelegate {
                         st.fail("Codex 状态已变化，已取消重启");
                         return;
                     }
-                    if running.terminate() {
-                        Some(())
-                    } else {
-                        st.fail("Codex 未能退出");
-                        return;
-                    }
+                    Some(running)
                 }
             }
         };
-        if terminated_or_gone.is_none() {
+        let Some(running) = running else {
             self.launch_bridge();
             return;
+        };
+        if running.terminate() {
+            self.wait_for_exit(pid, since, plan, 0);
+        } else {
+            self.ivars().state.borrow_mut().fail("Codex 未能退出");
         }
-        self.wait_for_exit(pid, since, plan, 0);
     }
 
     fn manual_restart_desktop(&self, pid: i32, since: Option<i64>, force_immediate: bool) {
-        let already_gone = {
+        let running = {
             let mut st = self.ivars().state.borrow_mut();
             Self::abort_active_bridge(&mut st);
             st.attaching = false;
@@ -1490,7 +1498,7 @@ impl ProjectMenuDelegate {
             });
             st.refresh_header_button(false);
             match find_chatgpt_app() {
-                None => true,
+                None => None,
                 Some(running)
                     if running.processIdentifier() != pid || !is_target_alive(pid, since) =>
                 {
@@ -1498,19 +1506,17 @@ impl ProjectMenuDelegate {
                     st.reflect_desktop();
                     return;
                 }
-                Some(running) => {
-                    if force_immediate {
-                        let _ = running.forceTerminate();
-                    } else {
-                        let _ = running.terminate();
-                    }
-                    false
-                }
+                Some(running) => Some(running),
             }
         };
-        if already_gone {
+        let Some(running) = running else {
             self.launch_bridge();
             return;
+        };
+        if force_immediate {
+            let _ = running.forceTerminate();
+        } else {
+            let _ = running.terminate();
         }
 
         thread::spawn(move || {
@@ -1618,54 +1624,56 @@ impl ProjectMenuDelegate {
             };
             run_on_main(move || {
                 with_delegate(|d| {
-                    let mut st = d.ivars().state.borrow_mut();
-                    st.cached_install = Some(install);
-                    st.last_install_check = Some(Instant::now());
-                    if remote_busy {
-                        st.fail("远程有任务正在进行，已取消重启");
-                        return;
-                    }
-                    let matches = install.plan() == Some(plan);
-                    let current = current_session();
-                    if st.quitting
-                        || !screen_available()
-                        || !permits_restart(target, matches, current, phase, local_activity)
-                    {
-                        match local_activity {
-                            crate::core::countdown::Activity::Busy => {
-                                st.fail("有任务正在进行，已取消重启")
-                            }
-                            crate::core::countdown::Activity::Unknown => {
-                                st.fail("无法确认任务状态，已取消重启")
-                            }
-                            crate::core::countdown::Activity::Idle => {
-                                st.fail("Codex 状态已变化，已取消重启")
-                            }
+                    let running = {
+                        let mut st = d.ivars().state.borrow_mut();
+                        st.cached_install = Some(install);
+                        st.last_install_check = Some(Instant::now());
+                        if remote_busy {
+                            st.fail("远程有任务正在进行，已取消重启");
+                            return;
                         }
-                        return;
-                    }
-                    let Some(running) = find_chatgpt_app() else {
-                        st.fail("Codex 状态已变化，已取消重启");
-                        return;
+                        let matches = install.plan() == Some(plan);
+                        let current = current_session();
+                        if st.quitting
+                            || !screen_available()
+                            || !permits_restart(target, matches, current, phase, local_activity)
+                        {
+                            match local_activity {
+                                crate::core::countdown::Activity::Busy => {
+                                    st.fail("有任务正在进行，已取消重启")
+                                }
+                                crate::core::countdown::Activity::Unknown => {
+                                    st.fail("无法确认任务状态，已取消重启")
+                                }
+                                crate::core::countdown::Activity::Idle => {
+                                    st.fail("Codex 状态已变化，已取消重启")
+                                }
+                            }
+                            return;
+                        }
+                        let Some(running) = find_chatgpt_app() else {
+                            st.fail("Codex 状态已变化，已取消重启");
+                            return;
+                        };
+                        if running.processIdentifier() != target.pid
+                            || process_start(target.pid) != Some(target.since)
+                        {
+                            st.fail("Codex 状态已变化，已取消重启");
+                            return;
+                        }
+                        st.countdown.postpone(target);
+                        st.update_status(if plan.is_update() {
+                            "正在等待 Codex 安装更新…"
+                        } else {
+                            "正在重启 Codex…"
+                        });
+                        st.refresh_header_button(false);
+                        running
                     };
-                    if running.processIdentifier() != target.pid
-                        || process_start(target.pid) != Some(target.since)
-                    {
-                        st.fail("Codex 状态已变化，已取消重启");
-                        return;
-                    }
-                    st.countdown.postpone(target);
-                    st.update_status(if plan.is_update() {
-                        "正在等待 Codex 安装更新…"
-                    } else {
-                        "正在重启 Codex…"
-                    });
-                    st.refresh_header_button(false);
                     if running.terminate() {
-                        drop(st);
                         d.wait_for_exit(target.pid, Some(target.since), plan, 0);
                     } else {
-                        st.fail("Codex 未能退出");
+                        d.ivars().state.borrow_mut().fail("Codex 未能退出");
                     }
                 });
             });
@@ -1775,10 +1783,11 @@ impl ProjectMenuDelegate {
             st.update_status("等待侧栏加载项目");
             st.refresh_header_button(false);
         }
-        if let Some(since) = process_start(pid)
-            && let Some(w) = &self.ivars().state.borrow().watcher
-        {
-            w.update_since(since);
+        if let Some(since) = process_start(pid) {
+            let st = self.ivars().state.borrow();
+            if let Some(w) = &st.watcher {
+                w.update_since(since);
+            }
         }
         self.watch_bridge_exit(pid, alive);
         self.wait_for_sidebar(pid);
@@ -2108,6 +2117,20 @@ fn install_sigterm_handler() {
 }
 
 pub fn run_app() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        log_line(&format!("panic at {loc}: {msg}"));
+    }));
     let _instance_lock = match SingleInstanceLock::try_acquire_default() {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => {

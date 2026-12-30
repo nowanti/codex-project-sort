@@ -13,9 +13,9 @@
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleVersion</key>
-    <string>26123001</string>
+    <string>26123002</string>
     <key>CFBundleShortVersionString</key>
-    <string>26.1230.1</string>
+    <string>26.1230.2</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSUIElement</key>
