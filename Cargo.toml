@@ -1,6 +1,6 @@
 [package]
 name = "codex-project-sort"
-version = "26.1230.2"
+version = "26.1230.3"
 edition = "2024"
 
 [[bin]]

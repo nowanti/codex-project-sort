@@ -9,6 +9,7 @@ use crate::core::model::{
     APP_NAME, BridgeStatus, CHATGPT_BUNDLE_ID, RecentSession, SessionStatus, SortMode,
     WatcherSnapshot, default_codex_home,
 };
+use crate::core::self_update::{AppRelease, CURRENT_VERSION, UpdateCheckOutcome, should_auto_check};
 use crate::core::watcher::WatcherHandle;
 use crate::platform::macos::launcher::{
     default_port_file, launch_chatgpt, process_has_debug_port,
@@ -18,6 +19,9 @@ use crate::platform::macos::lifecycle::{
     is_codex_singleton_lock_held, plan_decide, process_start, screen_available,
 };
 use crate::platform::macos::login_item;
+use crate::platform::macos::self_update::{
+    check_for_updates, download_and_stage_update, spawn_apply_and_relaunch,
+};
 use crate::platform::macos::session_url::{build_session_url, open_url_in_chatgpt};
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -213,9 +217,23 @@ fn status_icon(status: SessionStatus) -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-fn attributed_title(session: &RecentSession) -> Retained<NSAttributedString> {
-    let main_text = truncated_title(&session.title, MAX_TITLE_CHARS);
-    let suffix = format!("  {}", location_text(session));
+fn update_available_icon() -> Option<Retained<NSImage>> {
+    let base = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("arrow.down.circle.fill"),
+        Some(&NSString::from_str("有新版本可用")),
+    )?;
+    let size_cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(11.0, unsafe {
+        objc2_app_kit::NSFontWeightSemibold
+    });
+    let colors = objc2_foundation::NSArray::from_retained_slice(&[NSColor::systemBlueColor()]);
+    let palette_cfg = NSImageSymbolConfiguration::configurationWithPaletteColors(&colors);
+    let combined = size_cfg.configurationByApplyingConfiguration(&palette_cfg);
+    let image = base.imageWithSymbolConfiguration(&combined)?;
+    image.setTemplate(false);
+    Some(image)
+}
+
+fn attributed_two_part(main_text: &str, suffix: &str) -> Retained<NSAttributedString> {
     let full = NSMutableAttributedString::new();
 
     unsafe {
@@ -232,30 +250,38 @@ fn attributed_title(session: &RecentSession) -> Retained<NSAttributedString> {
         );
         let part_main = NSAttributedString::initWithString_attributes(
             NSAttributedString::alloc(),
-            &NSString::from_str(&main_text),
+            &NSString::from_str(main_text),
             Some(&attrs_main),
         );
         full.appendAttributedString(&part_main);
 
-        let font_sub = NSFont::systemFontOfSize(12.0);
-        let color_sub = NSColor::secondaryLabelColor();
-        let font_sub_obj: &AnyObject = &*(&*font_sub as *const NSFont).cast::<AnyObject>();
-        let color_sub_obj: &AnyObject = &*(&*color_sub as *const NSColor).cast::<AnyObject>();
-        let attrs_sub = NSDictionary::<NSString, AnyObject>::from_slices(
-            &[
-                objc2_app_kit::NSFontAttributeName,
-                objc2_app_kit::NSForegroundColorAttributeName,
-            ],
-            &[font_sub_obj, color_sub_obj],
-        );
-        let part_sub = NSAttributedString::initWithString_attributes(
-            NSAttributedString::alloc(),
-            &NSString::from_str(&suffix),
-            Some(&attrs_sub),
-        );
-        full.appendAttributedString(&part_sub);
+        if !suffix.is_empty() {
+            let font_sub = NSFont::systemFontOfSize(12.0);
+            let color_sub = NSColor::secondaryLabelColor();
+            let font_sub_obj: &AnyObject = &*(&*font_sub as *const NSFont).cast::<AnyObject>();
+            let color_sub_obj: &AnyObject = &*(&*color_sub as *const NSColor).cast::<AnyObject>();
+            let attrs_sub = NSDictionary::<NSString, AnyObject>::from_slices(
+                &[
+                    objc2_app_kit::NSFontAttributeName,
+                    objc2_app_kit::NSForegroundColorAttributeName,
+                ],
+                &[font_sub_obj, color_sub_obj],
+            );
+            let part_sub = NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &NSString::from_str(suffix),
+                Some(&attrs_sub),
+            );
+            full.appendAttributedString(&part_sub);
+        }
     }
     Retained::into_super(full)
+}
+
+fn attributed_title(session: &RecentSession) -> Retained<NSAttributedString> {
+    let main_text = truncated_title(&session.title, MAX_TITLE_CHARS);
+    let suffix = format!("  {}", location_text(session));
+    attributed_two_part(&main_text, &suffix)
 }
 
 fn find_chatgpt_app() -> Option<Retained<NSRunningApplication>> {
@@ -333,6 +359,11 @@ struct AppState {
     displayed_sessions: Vec<RecentSession>,
     mode_rows: Vec<Retained<NSMenuItem>>,
     autostart_row: Option<Retained<NSMenuItem>>,
+    update_row: Option<Retained<NSMenuItem>>,
+    checking_update: bool,
+    installing_update: bool,
+    available_update: Option<AppRelease>,
+    last_auto_check_poll: Option<Instant>,
     mode: SortMode,
     menu_open: bool,
 
@@ -398,6 +429,53 @@ impl AppState {
         if self.mode_rows.len() == 2 {
             self.mode_rows[0].setState(if self.mode == SortMode::Prompt { 1 } else { 0 });
             self.mode_rows[1].setState(if self.mode == SortMode::Response { 1 } else { 0 });
+        }
+    }
+
+    fn refresh_update_row(&self) {
+        let Some(row) = &self.update_row else {
+            return;
+        };
+        if self.installing_update {
+            let ver = self
+                .available_update
+                .as_ref()
+                .map(|r| r.version.as_str())
+                .unwrap_or(CURRENT_VERSION);
+            let title = attributed_two_part("正在更新…", &format!("  v{ver}"));
+            row.setAttributedTitle(Some(&title));
+            row.setImage(None);
+            row.setEnabled(false);
+            row.setToolTip(Some(&NSString::from_str("正在下载并安装新版本，请稍候")));
+        } else if self.checking_update {
+            let title = attributed_two_part("正在检查更新…", &format!("  v{CURRENT_VERSION}"));
+            row.setAttributedTitle(Some(&title));
+            row.setImage(None);
+            row.setEnabled(false);
+            row.setToolTip(Some(&NSString::from_str("正在检查 GitHub 是否有新版本")));
+        } else if let Some(rel) = &self.available_update {
+            let title = attributed_two_part(
+                &format!("更新到 v{}", rel.version),
+                &format!("  当前 v{CURRENT_VERSION}"),
+            );
+            row.setAttributedTitle(Some(&title));
+            let icon = update_available_icon();
+            row.setImage(icon.as_deref());
+            row.setEnabled(true);
+            let tip = if rel.notes.is_empty() {
+                format!("点击更新到 v{}", rel.version)
+            } else {
+                format!("发现新版本 v{}\n{}", rel.version, rel.notes)
+            };
+            row.setToolTip(Some(&NSString::from_str(&tip)));
+        } else {
+            let title = attributed_two_part("检查更新", &format!("  v{CURRENT_VERSION}"));
+            row.setAttributedTitle(Some(&title));
+            row.setImage(None);
+            row.setEnabled(true);
+            row.setToolTip(Some(&NSString::from_str(
+                "点击检查是否有新版本（每日自动检查一次）",
+            )));
         }
     }
 
@@ -515,6 +593,40 @@ fn load_mode_pref() -> SortMode {
     SortMode::from_pref(raw.as_deref())
 }
 
+fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn load_last_update_check() -> i64 {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    defaults
+        .stringForKey(&NSString::from_str("lastUpdateCheck"))
+        .and_then(|s| s.to_string().parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+fn save_last_update_check(epoch: i64) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let val = NSString::from_str(&epoch.to_string());
+    let obj: &AnyObject = unsafe { &*(&*val as *const NSString).cast::<AnyObject>() };
+    unsafe {
+        defaults.setObject_forKey(Some(obj), &NSString::from_str("lastUpdateCheck"));
+    }
+}
+
+fn show_info_alert(mtm: MainThreadMarker, title: &str, detail: &str) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(detail));
+    alert.addButtonWithTitle(&NSString::from_str("好"));
+    alert.window().setLevel(objc2_app_kit::NSFloatingWindowLevel);
+    NSApplication::sharedApplication(mtm).activate();
+    alert.runModal();
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -540,6 +652,13 @@ define_class!(
                 NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &timer_block)
             };
             self.ivars().state.borrow_mut().timer = Some(timer);
+
+            thread::spawn(|| {
+                thread::sleep(Duration::from_secs(15));
+                run_on_main(|| {
+                    with_delegate(|d| d.maybe_auto_check_update());
+                });
+            });
         }
 
         #[unsafe(method(applicationWillTerminate:))]
@@ -712,6 +831,12 @@ define_class!(
                 }
             }
             self.refresh_install_async();
+            self.maybe_auto_check_update();
+        }
+
+        #[unsafe(method(checkUpdateClicked:))]
+        fn check_update_clicked(&self, _sender: Option<&AnyObject>) {
+            self.handle_check_update_clicked();
         }
 
         #[unsafe(method(cancelCountdownNote:))]
@@ -832,6 +957,17 @@ impl ProjectMenuDelegate {
         autostart_row.setState(if login_item::is_enabled() { 1 } else { 0 });
         menu.addItem(&autostart_row);
 
+        let update_row = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(""),
+                Some(sel!(checkUpdateClicked:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { update_row.setTarget(Some(self)) };
+        menu.addItem(&update_row);
+
         let quit_row = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -853,8 +989,10 @@ impl ProjectMenuDelegate {
             st.recent_header = Some(recent_header);
             st.mode_rows = mode_rows;
             st.autostart_row = Some(autostart_row);
+            st.update_row = Some(update_row);
             st.mark_modes();
             st.refresh_header_button(false);
+            st.refresh_update_row();
         }
         self.replace_session_items();
     }
@@ -1182,6 +1320,7 @@ impl ProjectMenuDelegate {
     }
 
     fn check_idle(&self) {
+        self.maybe_auto_check_update();
         let (target, busy_state, panel_visible_opt, should_read_install) = {
             let mut st = self.ivars().state.borrow_mut();
             if st.quitting || st.pending || st.attaching || st.bridge.is_some() {
@@ -1270,6 +1409,183 @@ impl ProjectMenuDelegate {
                         CountdownAction::Hide => d.ivars().state.borrow_mut().cancel_countdown(),
                         CountdownAction::Show(secs) => d.show_notice(secs),
                         CountdownAction::Restart(req) => d.restore_sorting(req),
+                    }
+                });
+            });
+        });
+    }
+
+    fn handle_check_update_clicked(&self) {
+        let available = {
+            let st = self.ivars().state.borrow();
+            if st.quitting || st.checking_update || st.installing_update {
+                return;
+            }
+            st.available_update.clone()
+        };
+        if let Some(rel) = available {
+            self.present_update_prompt(rel);
+        } else {
+            self.trigger_update_check(true);
+        }
+    }
+
+    fn maybe_auto_check_update(&self) {
+        let should_check_prefs = {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.quitting
+                || st.checking_update
+                || st.installing_update
+                || st.available_update.is_some()
+            {
+                return;
+            }
+            if st
+                .last_auto_check_poll
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+            {
+                return;
+            }
+            st.last_auto_check_poll = Some(Instant::now());
+            true
+        };
+        if should_check_prefs && should_auto_check(load_last_update_check(), now_epoch_secs()) {
+            self.trigger_update_check(false);
+        }
+    }
+
+    fn trigger_update_check(&self, manual: bool) {
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.quitting || st.checking_update || st.installing_update {
+                return;
+            }
+            st.checking_update = true;
+            st.refresh_update_row();
+        }
+        thread::spawn(move || {
+            let outcome = check_for_updates();
+            run_on_main(move || {
+                with_delegate(|d| {
+                    let action = {
+                        let mut st = d.ivars().state.borrow_mut();
+                        st.checking_update = false;
+                        if st.quitting {
+                            return;
+                        }
+                        match outcome {
+                            Ok(UpdateCheckOutcome::Available(rel)) => {
+                                save_last_update_check(now_epoch_secs());
+                                log_line(&format!(
+                                    "update available: v{} (current v{})",
+                                    rel.version, CURRENT_VERSION
+                                ));
+                                st.available_update = Some(rel.clone());
+                                st.refresh_update_row();
+                                if manual { Some(Ok(Some(rel))) } else { None }
+                            }
+                            Ok(UpdateCheckOutcome::UpToDate { .. }) => {
+                                save_last_update_check(now_epoch_secs());
+                                st.available_update = None;
+                                st.refresh_update_row();
+                                if manual { Some(Ok(None)) } else { None }
+                            }
+                            Err(err) => {
+                                log_line(&format!("update check failed: {err}"));
+                                st.refresh_update_row();
+                                if manual { Some(Err(err)) } else { None }
+                            }
+                        }
+                    };
+                    match action {
+                        Some(Ok(Some(rel))) => d.present_update_prompt(rel),
+                        Some(Ok(None)) => show_info_alert(
+                            d.mtm(),
+                            "已是最新版本",
+                            &format!("当前版本 v{CURRENT_VERSION} 已经是最新版本。"),
+                        ),
+                        Some(Err(err)) => show_info_alert(
+                            d.mtm(),
+                            "检查更新失败",
+                            &format!("无法获取最新版本信息：{err}"),
+                        ),
+                        None => {}
+                    }
+                });
+            });
+        });
+    }
+
+    fn present_update_prompt(&self, release: AppRelease) {
+        let mtm = self.mtm();
+        let detail = if release.notes.is_empty() {
+            format!("当前版本：v{CURRENT_VERSION}\n更新过程不会打断正在运行的 Codex。")
+        } else {
+            format!(
+                "当前版本：v{CURRENT_VERSION}\n更新过程不会打断正在运行的 Codex。\n\n{}",
+                release.notes
+            )
+        };
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&format!(
+            "发现新版本 v{}",
+            release.version
+        )));
+        alert.setInformativeText(&NSString::from_str(&detail));
+        let later_btn = alert.addButtonWithTitle(&NSString::from_str("稍后再说"));
+        let update_btn = alert.addButtonWithTitle(&NSString::from_str("立即更新"));
+        later_btn.setKeyEquivalent(&NSString::from_str("\r"));
+        update_btn.setKeyEquivalent(&NSString::from_str(""));
+        alert.window().setLevel(objc2_app_kit::NSFloatingWindowLevel);
+        NSApplication::sharedApplication(mtm).activate();
+        if alert.runModal() == NSAlertSecondButtonReturn {
+            self.install_app_update(release);
+        }
+    }
+
+    fn install_app_update(&self, release: AppRelease) {
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.quitting || st.installing_update {
+                return;
+            }
+            st.installing_update = true;
+            st.refresh_update_row();
+            st.update_status(&format!("正在更新到 v{}…", release.version));
+        }
+        thread::spawn(move || {
+            let staged_res = download_and_stage_update(&release);
+            run_on_main(move || {
+                with_delegate(|d| match staged_res {
+                    Ok(staged) => {
+                        if let Err(err) = spawn_apply_and_relaunch(&staged, std::process::id()) {
+                            log_line(&format!("self-update launch failed: {err}"));
+                            let _ = fs::remove_dir_all(&staged.stage_root);
+                            {
+                                let mut st = d.ivars().state.borrow_mut();
+                                st.installing_update = false;
+                                st.refresh_update_row();
+                                st.reflect_desktop();
+                            }
+                            show_info_alert(d.mtm(), "更新失败", &err);
+                            return;
+                        }
+                        log_line(&format!(
+                            "applying self-update v{}; restarting app",
+                            staged.version
+                        ));
+                        let app = NSApplication::sharedApplication(d.mtm());
+                        app.terminate(None);
+                    }
+                    Err(err) => {
+                        log_line(&format!("self-update failed: {err}"));
+                        {
+                            let mut st = d.ivars().state.borrow_mut();
+                            st.installing_update = false;
+                            st.refresh_update_row();
+                            st.reflect_desktop();
+                        }
+                        show_info_alert(d.mtm(), "更新失败", &err);
                     }
                 });
             });
@@ -2158,6 +2474,11 @@ pub fn run_app() {
         displayed_sessions: Vec::new(),
         mode_rows: Vec::new(),
         autostart_row: None,
+        update_row: None,
+        checking_update: false,
+        installing_update: false,
+        available_update: None,
+        last_auto_check_poll: None,
         mode,
         menu_open: false,
         watcher: None,

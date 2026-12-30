@@ -736,3 +736,112 @@ fn macos_cancel_tracking_pattern_allows_reentrant_borrow_mut() {
     }
     assert!(!state.borrow().menu_open);
 }
+
+#[test]
+fn self_update_version_comparison_and_daily_interval() {
+    use crate::core::self_update::{
+        AUTO_CHECK_INTERVAL_SECS, is_newer_version, parse_version, should_auto_check,
+    };
+
+    assert_eq!(parse_version("v26.1230.3"), Some(vec![26, 1230, 3]));
+    assert_eq!(parse_version("26.1230.3"), Some(vec![26, 1230, 3]));
+    assert_eq!(parse_version("v1.0.0-beta.1"), None);
+    assert_eq!(parse_version(""), None);
+
+    assert!(is_newer_version("26.1229.1", "26.1230.1"));
+    assert!(is_newer_version("26.1230.2", "v26.1230.10"));
+    assert!(!is_newer_version("26.1230.3", "26.1230.3"));
+    assert!(!is_newer_version("26.1230.3", "26.1230.2"));
+    assert!(!is_newer_version("26.1230.3", "26.1230.4-rc1"));
+
+    assert!(should_auto_check(0, 1000));
+    assert!(!should_auto_check(1000, 1000 + AUTO_CHECK_INTERVAL_SECS - 1));
+    assert!(should_auto_check(1000, 1000 + AUTO_CHECK_INTERVAL_SECS));
+}
+
+#[test]
+fn self_update_release_json_parsing_and_security_checks() {
+    use crate::core::self_update::{UpdateCheckOutcome, parse_latest_release};
+
+    let sample = r###"{
+        "tag_name": "v26.1231.1",
+        "html_url": "https://github.com/nowanti/codex-project-sort/releases/tag/v26.1231.1",
+        "draft": false,
+        "prerelease": false,
+        "body": "## 更新说明\n- **新增** 自动检查更新\nSHA-256: abc\nFull Changelog: https://example.com",
+        "assets": [
+            {
+                "name": "codex-project-sort-v26.1231.1-macos-arm64.zip",
+                "browser_download_url": "https://github.com/nowanti/codex-project-sort/releases/download/v26.1231.1/codex-project-sort-v26.1231.1-macos-arm64.zip",
+                "digest": "sha256:BE0F3EA726FE7EB3F05A5F6B1D86BA72BE0BEB0116BD4754367A746A5A7808A7",
+                "size": 3000000
+            }
+        ]
+    }"###;
+
+    match parse_latest_release(sample, "26.1230.3", "aarch64").unwrap() {
+        UpdateCheckOutcome::Available(rel) => {
+            assert_eq!(rel.version, "26.1231.1");
+            assert_eq!(
+                rel.sha256.as_deref(),
+                Some("be0f3ea726fe7eb3f05a5f6b1d86ba72be0beb0116bd4754367a746a5a7808a7")
+            );
+            assert!(rel.notes.contains("新增 自动检查更新"));
+            assert!(!rel.notes.contains("SHA-256"));
+            assert!(!rel.notes.contains("Full Changelog"));
+        }
+        other => panic!("expected Available, got {other:?}"),
+    }
+
+    assert_eq!(
+        parse_latest_release(sample, "26.1231.1", "aarch64").unwrap(),
+        UpdateCheckOutcome::UpToDate {
+            current: "26.1231.1".into(),
+            latest: "26.1231.1".into(),
+        }
+    );
+
+    let untrusted = sample.replace(
+        "https://github.com/nowanti/codex-project-sort/releases/download/",
+        "https://evil.example.com/download/",
+    );
+    assert!(parse_latest_release(&untrusted, "26.1230.3", "aarch64").is_err());
+
+    let prerelease = sample.replace("\"prerelease\": false", "\"prerelease\": true");
+    assert!(parse_latest_release(&prerelease, "26.1230.3", "aarch64").is_err());
+}
+
+#[test]
+fn self_update_scutil_proxy_parsing() {
+    use crate::core::self_update::parse_scutil_proxy;
+
+    let mac_proxy = r#"<dictionary> {
+      HTTPEnable : 1
+      HTTPPort : 7890
+      HTTPProxy : 127.0.0.1
+      HTTPSEnable : 1
+      HTTPSPort : 7890
+      HTTPSProxy : 127.0.0.1
+      SOCKSEnable : 1
+      SOCKSPort : 7890
+      SOCKSProxy : 127.0.0.1
+    }"#;
+    assert_eq!(
+        parse_scutil_proxy(mac_proxy).as_deref(),
+        Some("http://127.0.0.1:7890")
+    );
+
+    let socks_only = r#"<dictionary> {
+      HTTPEnable : 0
+      HTTPSEnable : 0
+      SOCKSEnable : 1
+      SOCKSPort : 1080
+      SOCKSProxy : 127.0.0.1
+    }"#;
+    assert_eq!(
+        parse_scutil_proxy(socks_only).as_deref(),
+        Some("socks5h://127.0.0.1:1080")
+    );
+
+    assert_eq!(parse_scutil_proxy("<dictionary> {\n  HTTPEnable : 0\n}"), None);
+}
