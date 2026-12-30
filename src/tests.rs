@@ -558,3 +558,135 @@ fn ws_loopback_framing_ping_fragmented_and_close() {
     writer.lock().unwrap().close();
     server.join().unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_header_action_resolution() {
+    use crate::platform::macos::lifecycle::{InstallerState, SparkleState};
+    use crate::platform::macos::ui::{HeaderAction, resolve_header_action};
+
+    let inactive = SparkleState {
+        installed: Some(100),
+        staged: None,
+        installer: InstallerState::Inactive,
+    };
+    let update_ready = SparkleState {
+        installed: Some(100),
+        staged: Some(101),
+        installer: InstallerState::Active,
+    };
+    let installing_active = SparkleState {
+        installed: Some(100),
+        staged: None,
+        installer: InstallerState::Active,
+    };
+    let installing_prep = SparkleState {
+        installed: Some(100),
+        staged: Some(101),
+        installer: InstallerState::Preparing,
+    };
+
+    assert_eq!(
+        resolve_header_action(false, Some(inactive), false),
+        HeaderAction::Launch
+    );
+    assert_eq!(
+        resolve_header_action(false, Some(update_ready), true),
+        HeaderAction::Launch
+    );
+    assert_eq!(
+        resolve_header_action(true, None, false),
+        HeaderAction::Restart
+    );
+    assert_eq!(
+        resolve_header_action(true, Some(inactive), false),
+        HeaderAction::Restart
+    );
+    assert_eq!(
+        resolve_header_action(true, Some(inactive), true),
+        HeaderAction::ForceRestart
+    );
+    assert_eq!(
+        resolve_header_action(true, Some(update_ready), false),
+        HeaderAction::Update
+    );
+    assert_eq!(
+        resolve_header_action(true, Some(update_ready), true),
+        HeaderAction::Update
+    );
+    assert_eq!(
+        resolve_header_action(true, Some(installing_active), false),
+        HeaderAction::Updating
+    );
+    assert_eq!(
+        resolve_header_action(true, Some(installing_active), true),
+        HeaderAction::Updating
+    );
+    assert_eq!(
+        resolve_header_action(true, Some(installing_prep), true),
+        HeaderAction::Updating
+    );
+    assert!(!HeaderAction::Updating.spec().2);
+}
+
+#[test]
+fn cdp_abort_unblocks_pending_send_immediately() {
+    use crate::core::bridge::CdpClient;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut raw = reader.into_inner();
+        raw.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Accept: dummy\r\n\r\n",
+        )
+        .unwrap();
+        raw.flush().unwrap();
+        // Hold the socket open without replying until the test finishes.
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let client = CdpClient::connect_simple(port, "/devtools/browser/hang").unwrap();
+    let abort = client.abort_handle();
+    let aborter = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        abort.abort();
+    });
+
+    let start = Instant::now();
+    let res = client.send("Target.getTargets", json!({}), None);
+    let elapsed = start.elapsed();
+
+    assert!(res.is_err());
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "expected abort to unblock send immediately, took {elapsed:?}"
+    );
+
+    aborter.join().unwrap();
+    client.shutdown();
+    let _ = done_tx.send(());
+    server.join().unwrap();
+}

@@ -1,6 +1,6 @@
 [package]
 name = "codex-project-sort"
-version = "26.1229.1"
+version = "26.1230.1"
 edition = "2024"
 
 [[bin]]
@@ -38,14 +38,18 @@ objc2-app-kit = { version = "0.3", features = [
     "NSAlert",
     "NSApplication",
     "NSButton",
+    "NSButtonCell",
+    "NSCell",
     "NSColor",
     "NSControl",
+    "NSEvent",
     "NSFont",
     "NSGraphics",
     "NSImage",
     "NSMenu",
     "NSMenuItem",
     "NSPanel",
+    "NSParagraphStyle",
     "NSResponder",
     "NSRunningApplication",
     "NSStatusBar",

@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "codex-project-sort"
-version = "26.1229.1"
+version = "26.1230.1"
 dependencies = [
  "block2",
  "libc",

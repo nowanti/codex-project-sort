@@ -75,6 +75,21 @@ impl ConnectRetryState {
     }
 }
 
+#[derive(Clone)]
+pub struct CdpAbortHandle {
+    writer: Arc<Mutex<WsWriter>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl CdpAbortHandle {
+    pub fn abort(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut w) = self.writer.lock() {
+            w.close();
+        }
+    }
+}
+
 pub struct CdpClient {
     seq: AtomicU64,
     writer: Arc<Mutex<WsWriter>>,
@@ -225,6 +240,13 @@ impl CdpClient {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn abort_handle(&self) -> CdpAbortHandle {
+        CdpAbortHandle {
+            writer: Arc::clone(&self.writer),
+            closed: Arc::clone(&self.closed),
+        }
     }
 
     pub fn drain_detached(&self) -> Vec<String> {
@@ -666,6 +688,10 @@ impl ProjectBridge {
         self.dispose_views();
         self.client.shutdown();
     }
+
+    pub fn abort(self) {
+        self.client.shutdown();
+    }
 }
 
 pub enum BridgeCmd {
@@ -673,10 +699,12 @@ pub enum BridgeCmd {
     Wake,
     Apply { ids: Vec<String>, missing: usize },
     Stop,
+    Abort,
 }
 
 pub struct BridgeController {
     tx: Sender<BridgeCmd>,
+    abort_handle: CdpAbortHandle,
     join: Option<JoinHandle<()>>,
 }
 
@@ -697,6 +725,7 @@ impl BridgeController {
             let _ = wake_tx.send(BridgeCmd::Wake);
         });
         let client = CdpClient::connect(port, &ws_path, Some(wake_cb))?;
+        let abort_handle = client.abort_handle();
         let join = thread::Builder::new()
             .name("bridge-controller".to_string())
             .spawn(move || {
@@ -719,6 +748,10 @@ impl BridgeController {
                             bridge.close();
                             return;
                         }
+                        Ok(BridgeCmd::Abort) => {
+                            bridge.abort();
+                            return;
+                        }
                         Ok(BridgeCmd::Ready) => {
                             ready = true;
                         }
@@ -737,6 +770,10 @@ impl BridgeController {
                         match extra {
                             BridgeCmd::Stop => {
                                 bridge.close();
+                                return;
+                            }
+                            BridgeCmd::Abort => {
+                                bridge.abort();
                                 return;
                             }
                             BridgeCmd::Ready => {
@@ -778,7 +815,11 @@ impl BridgeController {
                 }
             })
             .ok();
-        Ok(Self { tx, join })
+        Ok(Self {
+            tx,
+            abort_handle,
+            join,
+        })
     }
 
     pub fn mark_ready(&self) {
@@ -793,6 +834,18 @@ impl BridgeController {
         let _ = self.tx.send(BridgeCmd::Stop);
         if let Some(join) = self.join.take() {
             let _ = join.join();
+        }
+    }
+
+    pub fn abort(mut self) {
+        self.abort_handle.abort();
+        let _ = self.tx.send(BridgeCmd::Abort);
+        if let Some(join) = self.join.take() {
+            let _ = thread::Builder::new()
+                .name("bridge-abort-join".to_string())
+                .spawn(move || {
+                    let _ = join.join();
+                });
         }
     }
 }
